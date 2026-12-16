@@ -12,6 +12,7 @@ android.permissions = INTERNET,WAKE_LOCK,ACCESS_NETWORK_STATE
 android.api = 33
 android.minapi = 21
 android.ndk = 25b
+android.build_tools = 33.0.2
 android.archs = arm64-v8a
 android.allow_backup = True
 android.uses_cleartext_traffic = True
