@@ -15,6 +15,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Update Buildozer
+        run: pip install --upgrade git+https://github.com
+
       - name: Build APK
         run: buildozer -v android debug
 
