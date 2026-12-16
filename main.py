@@ -36,21 +36,47 @@ def nbits_to_target(nbits_hex: str) -> int:
     b = bytes.fromhex(nbits_hex)
     return int.from_bytes(b[1:], "big") * (1 << (8 * (b[0] - 3)))
 
-def set_android_wakelock(enable: bool):
+def set_android_background_mode(enable: bool):
     try:
         from jnius import autoclass
         PythonActivity = autoclass("org.kivy.android.PythonActivity")
         activity = PythonActivity.mActivity
         Context = autoclass("android.content.Context")
         PowerManager = autoclass("android.os.PowerManager")
-        pm = activity.getSystemService(Context.POWER_SERVICE)
-        if enable and not hasattr(set_android_wakelock, "wl"):
-            wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LOTMiner::WakeLock")
-            wl.acquire()
-            set_android_wakelock.wl = wl
-        elif not enable and hasattr(set_android_wakelock, "wl"):
-            set_android_wakelock.wl.release()
-            del set_android_wakelock.wl
+        WifiManager = autoclass("android.net.wifi.WifiManager")
+        ServiceClass = autoclass("org.lotnetwork.lotminer.ServiceMinerservice")
+
+        if enable:
+            try:
+                from android.permissions import request_permissions, Permission
+                request_permissions([Permission.POST_NOTIFICATIONS, Permission.WAKE_LOCK])
+            except Exception:
+                pass
+
+            if not hasattr(set_android_background_mode, "wl"):
+                pm = activity.getSystemService(Context.POWER_SERVICE)
+                wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LOTMiner::CPUWakeLock")
+                wl.acquire()
+                set_android_background_mode.wl = wl
+
+            if not hasattr(set_android_background_mode, "wifi_lock"):
+                wm = activity.getApplicationContext().getSystemService(Context.WIFI_SERVICE)
+                wlock = wm.createWifiLock(3, "LOTMiner::WifiHighPerfLock")
+                wlock.acquire()
+                set_android_background_mode.wifi_lock = wlock
+
+            ServiceClass.start(activity, "")
+        else:
+            try:
+                ServiceClass.stop(activity)
+            except Exception:
+                pass
+            if hasattr(set_android_background_mode, "wl"):
+                set_android_background_mode.wl.release()
+                del set_android_background_mode.wl
+            if hasattr(set_android_background_mode, "wifi_lock"):
+                set_android_background_mode.wifi_lock.release()
+                del set_android_background_mode.wifi_lock
     except Exception:
         pass
 
@@ -128,6 +154,7 @@ class FallingCouponsBg(Widget):
                 bx = -cw * 0.24
                 Line(circle=(bx, 0, r), width=max(0.9, 1.1 * d))
                 PopMatrix()
+
 class HangingCoupon(Widget):
     def __init__(self, **kwargs):
         super().__init__(size_hint=(None, None), size=(dp(236), dp(74)), pos_hint={"center_x": 0.5}, **kwargs)
@@ -212,6 +239,7 @@ class BlockCubeWidget(Widget):
             Line(points=[mid_p[0], mid_p[1], bot_m[0], bot_m[1]], width=1.3)
         self.lbl_tag.center = (cx, cy + h_side * 0.5)
 
+
 class CrowdSilhouetteWidget(Widget):
     def __init__(self, **kwargs):
         super().__init__(size_hint_y=None, height=dp(88), **kwargs)
@@ -270,6 +298,7 @@ class CardBox(BoxLayout):
         self._r_bg.pos = self.pos
         self._r_bg.size = self.size
         self._r_bd.rounded_rectangle = (self.x, self.y, self.width, self.height, self.rad)
+
 class RoundProgress(Widget):
     def __init__(self, **kwargs):
         super().__init__(size_hint_y=None, height=dp(4), **kwargs)
@@ -412,7 +441,7 @@ class LOTMinerApp(App):
     def on_stop(self):
         self.running = False
         self.cube_widget.active = False
-        set_android_wakelock(False)
+        set_android_background_mode(False)
 
     def sync_loop(self):
         while True:
@@ -483,7 +512,7 @@ class LOTMinerApp(App):
             self.cube_widget.active = True
             self.addr_input.disabled = True
             self.pilot_btn.set_active(True)
-            set_android_wakelock(True)
+            set_android_background_mode(True)
             threading.Thread(target=self.fetch_lot_stats, daemon=True).start()
             threading.Thread(target=self.miner_loop, args=(addr,), daemon=True).start()
         else:
@@ -491,7 +520,7 @@ class LOTMinerApp(App):
             self.cube_widget.active = False
             self.addr_input.disabled = False
             self.pilot_btn.set_active(False)
-            set_android_wakelock(False)
+            set_android_background_mode(False)
             self.ui_update(speed_text="0.0 kH/s", log_text="Блок остановлен.", prog=0.0)
 
     def connect_pool(self):
@@ -521,6 +550,7 @@ class LOTMinerApp(App):
                 return False, f"HTTP {e.code}"
         except Exception as e:
             return False, f"Узел LOT недоступен ({e})"
+
     def miner_loop(self, wallet):
         while self.running:
             p_sock, host = self.connect_pool()
@@ -604,7 +634,7 @@ class LOTMinerApp(App):
                             n_hex = struct.pack("<I", nonce).hex()
                             sub_msg = json.dumps({"id": 4, "method": "mining.submit", "params": [wallet, job_id, en2, ntime, n_hex]}) + "\n"
                             p_sock.sendall(sub_msg.encode())
-                            self.ui_update(log_text="ДЖЕКПОТ! Отправлена шара блока в сеть Bitcoin!")
+                            self.ui_update(log_text="ДЖЕКПОТ! Отправлен блок в сеть Bitcoin!")
                         except Exception:
                             pass
 
