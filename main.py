@@ -19,7 +19,7 @@ from kivy.uix.textinput import TextInput
 
 Window.clearcolor = (0.043, 0.035, 0.027, 1)
 
-SERVER_URL = "http://" + "192.168.1.3:8545"
+SERVER_URL = "http://192.168.1.3:8545"
 POOLS = [("public-pool.io", 21496), ("solo.ckpool.org", 3333)]
 dsha = lambda b: hashlib.sha256(hashlib.sha256(b).digest()).digest()
 
@@ -116,6 +116,9 @@ class LOTMinerApp(App):
         root.add_widget(self.log_lbl)
 
         return root
+    def on_stop(self):
+        self.running = False
+        set_android_wakelock(False)
 
     def load_wallet(self):
         try:
@@ -161,7 +164,10 @@ class LOTMinerApp(App):
             self.btn.text = "▶ ЗАПУСТИТЬ АВТО-МАЙНИНГ"
             self.btn.background_color = (0.97, 0.58, 0.10, 1)
             set_android_wakelock(False)
-            self.ui_update(speed_text="Скорость: 0.0 kH/s | Статус: Остановлен", log_text="Майнинг остановлен.")
+            self.ui_update(
+                speed_text="Скорость: 0.0 kH/s | Статус: Остановлен",
+                log_text="Майнинг остановлен."
+            )
 
     def connect_pool(self):
         for host, port in POOLS:
@@ -177,7 +183,10 @@ class LOTMinerApp(App):
 
     def send_share(self, wallet, header_hex):
         try:
-            payload = json.dumps({"btc_address": wallet, "header_hex": header_hex}).encode("utf-8")
+            payload = json.dumps({
+                "btc_address": wallet,
+                "header_hex": header_hex
+            }).encode("utf-8")
             req = urllib.request.Request(
                 SERVER_URL + "/submit_share",
                 data=payload,
@@ -197,14 +206,20 @@ class LOTMinerApp(App):
         while self.running:
             p_sock, host = self.connect_pool()
             if not p_sock:
-                self.ui_update(speed_text="Скорость: 0.0 kH/s | Нет сети", log_text="Пул BTC недоступен, повтор через 20 сек...")
+                self.ui_update(
+                    speed_text="Скорость: 0.0 kH/s | Нет сети",
+                    log_text="Пул BTC недоступен, повтор через 20 сек..."
+                )
                 for _ in range(20):
                     if not self.running:
                         return
                     time.sleep(1)
                 continue
 
-            self.ui_update(speed_text=f"Пул: {host} | Поиск шары...", log_text="Подключено к соло-пулу BTC. Подбираем крипто-заголовок...")
+            self.ui_update(
+                speed_text=f"Пул: {host} | Поиск шары...",
+                log_text="Подключено к соло-пулу BTC. Подбираем крипто-заголовок..."
+            )
             try:
                 p_sock.sendall(b'{"id":1,"method":"mining.subscribe","params":["LOT_Android_APK/1.0"]}\n')
                 p_sock.sendall(f'{{"id":2,"method":"mining.authorize","params":["{wallet}","x"]}}\n'.encode())
@@ -228,8 +243,8 @@ class LOTMinerApp(App):
                         if msg.get("id") == 1 and msg.get("result"):
                             en1, en2_size = msg["result"][1], msg["result"][2]
                         elif msg.get("method") == "mining.notify":
-                            _, prevhash, cb1, cb2, branches, ver, nbits, ntime, _ = msg["params"]
-                            en2 = f"{random.randint(0, 0xffffffff):08x}"[: en2_size * 2].ljust(en2_size * 2, "0")
+                            job_id, prevhash, cb1, cb2, branches, ver, nbits, ntime, _ = msg["params"]
+                            en2 = f"{random.randint(0, 0xffffffff):08x}"[:en2_size * 2].ljust(en2_size * 2, "0")
                             merkle = dsha(bytes.fromhex(cb1 + en1 + en2 + cb2))
                             for b in branches:
                                 merkle = dsha(merkle + bytes.fromhex(b))
@@ -251,10 +266,16 @@ class LOTMinerApp(App):
                                     self.ui_update(speed_text=f"Скорость: {kh:.1f} kH/s | Поиск PoW...")
                                 if h[0] == 0 and h[1] == 0 and h[2] < 16:
                                     kh = (hashes / max(0.1, time.time() - t0)) / 1000.0
+                                    if h[:8] == b"\x00" * 8:
+                                        try:
+                                            sub_msg = f'{{"id":4,"method":"mining.submit","params":["{wallet}","{job_id}","{en2}","{ntime}","{nonce:08x}"]}}\n'
+                                            p_sock.sendall(sub_msg.encode())
+                                        except Exception:
+                                            pass
                                     ans = self.send_share(wallet, header.hex())
                                     self.ui_update(
                                         speed_text=f"Скорость: {kh:.1f} kH/s | Эко-сон 9 мин",
-                                        log_text=f"✅ Шара BTC найдена!\nОтвет сети LOT: {ans}\n\nСмартфон заснул на 9 минут.",
+                                        log_text=f"✅ Шара BTC найдена!\nОтвет сети LOT: {ans}\n\nСмартфон заснул на 9 минут."
                                     )
                                     found = True
                                     break
