@@ -13,7 +13,7 @@ import urllib.request
 from kivy.app import App
 from kivy.clock import Clock
 from kivy.core.window import Window
-from kivy.graphics import Color, Ellipse, Line, Mesh, PopMatrix, PushMatrix, Quad, Rotate, RoundedRectangle, Translate
+from kivy.graphics import Color, Ellipse, Line, PopMatrix, PushMatrix, Quad, Rotate, RoundedRectangle, Translate
 from kivy.metrics import dp
 from kivy.uix.behaviors import ButtonBehavior
 from kivy.uix.boxlayout import BoxLayout
@@ -87,7 +87,6 @@ class FallingCouponsBg(Widget):
             "freq": random.uniform(1.0, 1.6),
             "amp": dp(7 + 10 * depth),
         }
-
     def _step(self, dt):
         cx, top_y, bot_y = self._bounds()
         self.canvas.clear()
@@ -140,7 +139,7 @@ class HangingCoupon(Widget):
         self.lbl_b = Label(text="B", bold=True, font_size="22sp", color=(1, 1, 1, 1))
         self.lbl_title = Label(text="LOT COUPON", bold=True, font_size="14.5sp", color=(1, 1, 1, 1))
         self.lbl_sub = Label(text="BTC BLOCK TICKET", font_size="8.5sp", color=(1, 0.94, 0.82, 0.95))
-        self.lbl_val = Label(text="1000\nLOT", bold=True, font_size="9.5sp", halign="center", color=(1, 0.96, 0.85, 1))
+        self.lbl_val = Label(text="LOT\nTICKET", bold=True, font_size="9sp", halign="center", color=(1, 0.96, 0.85, 1))
         self.add_widget(self.lbl_b)
         self.add_widget(self.lbl_title)
         self.add_widget(self.lbl_sub)
@@ -187,7 +186,6 @@ class HangingCoupon(Widget):
         self.lbl_title.center = (cx - dp(4), cy + dp(8))
         self.lbl_sub.center = (cx - dp(4), cy - dp(10))
         self.lbl_val.center = (cx + dp(78), cy)
-
 class BlockCubeWidget(Widget):
     def __init__(self, **kwargs):
         super().__init__(size_hint=(None, None), size=(dp(150), dp(122)), pos_hint={"center_x": 0.5}, **kwargs)
@@ -217,25 +215,20 @@ class BlockCubeWidget(Widget):
 
         self.canvas.before.clear()
         with self.canvas.before:
-            # Мягкое рассеянное свечение вокруг куба
             Color(c_main[0], c_main[1], c_main[2], 0.06 + 0.03 * pulse)
             Ellipse(pos=(cx - dp(86), cy - dp(68)), size=(dp(172), dp(136)))
             Color(c_main[0], c_main[1], c_main[2], 0.10 + 0.04 * pulse)
             Ellipse(pos=(cx - dp(66), cy - dp(52)), size=(dp(132), dp(104)))
 
-            # Верхняя грань куба (приёмник билетов)
             Color(0.26, 0.19, 0.11, 0.96) if not self.active else Color(0.12, 0.34, 0.23, 0.96)
             Quad(points=[top_p[0], top_p[1], right_p[0], right_p[1], mid_p[0], mid_p[1], left_p[0], left_p[1]])
 
-            # Левая грань куба
             Color(0.14, 0.11, 0.07, 0.98) if not self.active else Color(0.08, 0.22, 0.15, 0.98)
             Quad(points=[left_p[0], left_p[1], mid_p[0], mid_p[1], bot_m[0], bot_m[1], bot_l[0], bot_l[1]])
 
-            # Правая грань куба
             Color(0.10, 0.08, 0.05, 0.98) if not self.active else Color(0.06, 0.17, 0.12, 0.98)
             Quad(points=[mid_p[0], mid_p[1], right_p[0], right_p[1], bot_r[0], bot_r[1], bot_m[0], bot_m[1]])
 
-            # Светящиеся грани куба
             Color(c_main[0], c_main[1], c_main[2], 0.85)
             Line(points=[top_p[0], top_p[1], right_p[0], right_p[1], mid_p[0], mid_p[1], left_p[0], left_p[1], top_p[0], top_p[1]], width=1.4)
             Line(points=[left_p[0], left_p[1], bot_l[0], bot_l[1], bot_m[0], bot_m[1], bot_r[0], bot_r[1], right_p[0], right_p[1]], width=1.3)
@@ -246,43 +239,37 @@ class BlockCubeWidget(Widget):
 class CrowdSilhouetteWidget(Widget):
     def __init__(self, **kwargs):
         super().__init__(size_hint_y=None, height=dp(88), **kwargs)
-        # (смещение по X от -0.44 до 0.44, масштаб роста: 0.62..0.75 дети, 0.92..1.05 взрослые)
         self.people = [
-            (-0.42, 0.96), (-0.34, 0.68), (-0.26, 1.02), (-0.18, 0.94),
-            (-0.10, 0.64), (-0.02, 1.00), (0.06, 0.72), (0.14, 0.98),
-            (0.22, 0.66), (0.30, 1.03), (0.38, 0.92), (0.44, 0.70),
+            (-0.44, 0.96), (-0.36, 0.68), (-0.28, 1.02), (-0.20, 0.94),
+            (-0.12, 0.64), (-0.04, 1.00), (0.04, 0.72), (0.12, 0.98),
+            (0.20, 0.66), (0.28, 1.03), (0.36, 0.92), (0.44, 0.70),
         ]
         self.bind(pos=self._draw, size=self._draw)
 
     def _draw(self, *_):
         self.canvas.clear()
-        w = self.width if self.width > 10 else Window.width
-        cx = self.center_x
+        w = Window.width
+        cx = w * 0.5
         base_y = self.y
 
         with self.canvas:
-            # Тёплый отсвет от куба на земле перед толпой
             Color(0.97, 0.58, 0.10, 0.06)
             Ellipse(pos=(cx - w * 0.48, base_y - dp(25)), size=(w * 0.96, dp(95)))
 
             for nx, scale in self.people:
                 px = cx + nx * w
-                # Дуга полукруга: по краям чуть выше (дальше), в центре чуть ниже (ближе)
                 arc_y = base_y + (abs(nx) ** 1.7) * dp(26)
                 head_r = dp(8.5) * scale
                 body_w = dp(24) * scale
                 body_h = dp(44) * scale
 
-                # Контровой свет (золотая каёмка на плечах и голове от куба сверху)
                 Color(0.97, 0.62, 0.16, 0.42)
                 RoundedRectangle(pos=(px - body_w * 0.5 - dp(1), arc_y), size=(body_w + dp(2), body_h + dp(1.5)), radius=[dp(10) * scale])
                 Ellipse(pos=(px - head_r - dp(1), arc_y + body_h + dp(1.5)), size=(head_r * 2 + dp(2), head_r * 2 + dp(2)))
 
-                # Тёмный силуэт со спины
                 Color(0.03, 0.025, 0.02, 1.0)
                 RoundedRectangle(pos=(px - body_w * 0.5, arc_y), size=(body_w, body_h), radius=[dp(10) * scale])
                 Ellipse(pos=(px - head_r, arc_y + body_h + dp(1)), size=(head_r * 2, head_r * 2))
-
 class CardBox(BoxLayout):
     def __init__(self, bg=(0.09, 0.075, 0.058, 0.94), border=(0.35, 0.24, 0.11, 0.85), glow=(0.95, 0.55, 0.09, 0.045), radius=14, **kwargs):
         super().__init__(**kwargs)
@@ -389,11 +376,11 @@ class CubeActionButton(ButtonBehavior, CardBox):
             self.main_lbl.color = (0.98, 0.65, 0.15, 1)
             self.state_lbl.text = "Пуск"
             self.state_lbl.color = (0.98, 0.65, 0.15, 1)
-
 class LOTMinerApp(App):
     def build(self):
         self.running = False
         self.shares_sent = 0
+        self.won_lot = 0
         self.total_hashes = 0
         self.last_ticket_prevhash = ""
         self.cfg_file = os.path.join(self.user_data_dir, "lot_cfg.json")
@@ -406,21 +393,21 @@ class LOTMinerApp(App):
 
         screen = BoxLayout(orientation="vertical", padding=[dp(14), dp(10), dp(14), 0], spacing=dp(6))
 
-        top_bar = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(28), spacing=dp(8))
-        pill_t = CardBox(bg=(0.11, 0.09, 0.06, 0.92), border=(0.45, 0.30, 0.12, 0.85), glow=(0.95, 0.55, 0.09, 0.04), radius=14, padding=[dp(8), 0])
-        self.tickets_lbl = Label(text="Билетов: 0", bold=True, font_size="11sp", color=(0.98, 0.72, 0.22, 1))
+        top_bar = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(28), spacing=dp(6))
+        pill_t = CardBox(bg=(0.11, 0.09, 0.06, 0.92), border=(0.45, 0.30, 0.12, 0.85), glow=(0.95, 0.55, 0.09, 0.04), radius=14, padding=[dp(6), 0], size_hint_x=0.31)
+        self.tickets_lbl = Label(text="Билетов: 0", bold=True, font_size="10.5sp", color=(0.98, 0.72, 0.22, 1))
         pill_t.add_widget(self.tickets_lbl)
 
-        pill_h = CardBox(bg=(0.10, 0.08, 0.06, 0.92), border=(0.35, 0.25, 0.12, 0.85), glow=(0.95, 0.55, 0.09, 0.035), radius=14, padding=[dp(8), 0])
-        self.hashes_lbl = Label(text="Хеши: 0.0M", bold=True, font_size="11sp", color=(0.86, 0.80, 0.70, 1))
-        pill_h.add_widget(self.hashes_lbl)
+        pill_w = CardBox(bg=(0.12, 0.09, 0.05, 0.94), border=(0.75, 0.48, 0.14, 0.9), glow=(0.97, 0.58, 0.10, 0.05), radius=14, padding=[dp(6), 0], size_hint_x=0.39)
+        self.won_lbl = Label(text="Выиграно: 0 LOT", bold=True, font_size="10.5sp", color=(1.0, 0.82, 0.28, 1))
+        pill_w.add_widget(self.won_lbl)
 
-        pill_s = CardBox(bg=(0.07, 0.22, 0.16, 0.94), border=(0.16, 0.55, 0.38, 0.85), glow=(0.20, 0.85, 0.50, 0.045), radius=14, padding=[dp(8), 0])
-        self.speed_pill = Label(text="0.0 kH/s", bold=True, font_size="11sp", color=(0.25, 0.88, 0.55, 1))
+        pill_s = CardBox(bg=(0.07, 0.22, 0.16, 0.94), border=(0.16, 0.55, 0.38, 0.85), glow=(0.20, 0.85, 0.50, 0.045), radius=14, padding=[dp(6), 0], size_hint_x=0.30)
+        self.speed_pill = Label(text="0.0 kH/s", bold=True, font_size="10.5sp", color=(0.25, 0.88, 0.55, 1))
         pill_s.add_widget(self.speed_pill)
 
         top_bar.add_widget(pill_t)
-        top_bar.add_widget(pill_h)
+        top_bar.add_widget(pill_w)
         top_bar.add_widget(pill_s)
         screen.add_widget(top_bar)
 
@@ -479,20 +466,42 @@ class LOTMinerApp(App):
 
         screen.add_widget(CrowdSilhouetteWidget())
         root.add_widget(screen)
-        threading.Thread(target=self.ping_node, daemon=True).start()
+        threading.Thread(target=self.sync_loop, daemon=True).start()
         return root
-
     def on_stop(self):
         self.running = False
         self.cube_widget.active = False
         set_android_wakelock(False)
 
-    def ping_node(self):
-        try:
-            urllib.request.urlopen(SERVER_URL, timeout=3)
+    def sync_loop(self):
+        while True:
+            self.fetch_lot_stats()
+            time.sleep(15)
+
+    def fetch_lot_stats(self):
+        addr = self.addr_input.text.strip() if hasattr(self, "addr_input") else self.load_wallet()
+        online = False
+        endpoints = [f"/balance/{addr}", f"/api/balance?address={addr}", "/status", ""] if len(addr) >= 26 else ["/status", ""]
+        for ep in endpoints:
+            try:
+                raw = urllib.request.urlopen(SERVER_URL + ep, timeout=3).read().decode("utf-8", errors="ignore")
+                online = True
+                if raw.strip().startswith("{"):
+                    data = json.loads(raw)
+                    for key in ("balance", "lot_balance", "won", "reward", "tokens"):
+                        if key in data and isinstance(data[key], (int, float)):
+                            val = int(data[key]) if data[key] == int(data[key]) else round(data[key], 2)
+                            self.won_lot = val
+                            self.ui_update(won=val)
+                            break
+                break
+            except Exception:
+                continue
+
+        if online:
             Clock.schedule_once(lambda _: setattr(self.node_lbl, "text", "Узел: Онлайн"), 0)
             Clock.schedule_once(lambda _: setattr(self.node_lbl, "color", (0.25, 0.88, 0.55, 1)), 0)
-        except Exception:
+        else:
             Clock.schedule_once(lambda _: setattr(self.node_lbl, "text", "Узел: Офлайн"), 0)
             Clock.schedule_once(lambda _: setattr(self.node_lbl, "color", (0.95, 0.40, 0.35, 1)), 0)
 
@@ -513,7 +522,7 @@ class LOTMinerApp(App):
         except Exception:
             pass
 
-    def ui_update(self, speed_text=None, log_text=None, tickets=None, prog=None, prog_col=None, hashes_m=None):
+    def ui_update(self, speed_text=None, log_text=None, tickets=None, prog=None, prog_col=None, won=None):
         def _upd(_dt):
             if speed_text is not None:
                 self.speed_pill.text = speed_text
@@ -521,8 +530,8 @@ class LOTMinerApp(App):
                 self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] {log_text}"
             if tickets is not None:
                 self.tickets_lbl.text = f"Билетов: {tickets}"
-            if hashes_m is not None:
-                self.hashes_lbl.text = f"Хеши: {hashes_m:.2f}M"
+            if won is not None:
+                self.won_lbl.text = f"Выиграно: {won} LOT"
             if prog is not None:
                 self.prog_bar.set_progress(prog, prog_col)
         Clock.schedule_once(_upd, 0)
@@ -539,6 +548,7 @@ class LOTMinerApp(App):
             self.addr_input.disabled = True
             self.pilot_btn.set_active(True)
             set_android_wakelock(True)
+            threading.Thread(target=self.fetch_lot_stats, daemon=True).start()
             threading.Thread(target=self.miner_loop, args=(addr,), daemon=True).start()
         else:
             self.running = False
@@ -547,7 +557,6 @@ class LOTMinerApp(App):
             self.pilot_btn.set_active(False)
             set_android_wakelock(False)
             self.ui_update(speed_text="0.0 kH/s", log_text="Блок остановлен.", prog=0.0)
-
     def connect_pool(self):
         for host, port in POOLS:
             try:
@@ -569,17 +578,20 @@ class LOTMinerApp(App):
                 headers={"Content-Type": "application/json"},
             )
             resp = urllib.request.urlopen(req, timeout=6).read().decode("utf-8")
-            Clock.schedule_once(lambda _: setattr(self.node_lbl, "text", "Узел: Онлайн"), 0)
-            Clock.schedule_once(lambda _: setattr(self.node_lbl, "color", (0.25, 0.88, 0.55, 1)), 0)
-            return True, json.loads(resp).get("message", "Билет принят узлом LOT")
+            data = json.loads(resp)
+            for key in ("balance", "lot_balance", "won", "reward", "tokens"):
+                if key in data and isinstance(data[key], (int, float)):
+                    val = int(data[key]) if data[key] == int(data[key]) else round(data[key], 2)
+                    self.won_lot = val
+                    self.ui_update(won=val)
+                    break
+            return True, data.get("message", "Билет принят узлом LOT")
         except urllib.error.HTTPError as e:
             try:
                 return False, json.loads(e.read().decode("utf-8")).get("message", f"HTTP {e.code}")
             except Exception:
                 return False, f"HTTP {e.code}"
         except Exception as e:
-            Clock.schedule_once(lambda _: setattr(self.node_lbl, "text", "Узел: Офлайн"), 0)
-            Clock.schedule_once(lambda _: setattr(self.node_lbl, "color", (0.95, 0.40, 0.35, 1)), 0)
             return False, f"Узел LOT недоступен ({e})"
 
     def miner_loop(self, wallet):
@@ -663,7 +675,6 @@ class LOTMinerApp(App):
                         ticket_ready = (prevhash == self.last_ticket_prevhash)
                         self.ui_update(
                             speed_text=f"{kh:.1f} kH/s",
-                            hashes_m=self.total_hashes / 1_000_000.0,
                             prog=1.0 if ticket_ready else min(0.95, (hashes % 1_200_000) / 1_200_000.0),
                             prog_col=(0.25, 0.88, 0.55, 0.95) if ticket_ready else (0.97, 0.58, 0.10, 0.95),
                         )
@@ -695,4 +706,3 @@ class LOTMinerApp(App):
 
 if __name__ == "__main__":
     LOTMinerApp().run()
-
