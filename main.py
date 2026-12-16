@@ -47,7 +47,7 @@ def set_android_wakelock(enable: bool):
         pass
 
 class FallingCouponsBg(Widget):
-    def __init__(self, count=9, **kwargs):
+    def __init__(self, count=10, **kwargs):
         super().__init__(**kwargs)
         self.items = []
         for _ in range(count):
@@ -56,42 +56,45 @@ class FallingCouponsBg(Widget):
         self.items.sort(key=lambda it: it["depth"])
         Clock.schedule_interval(self._step, 1.0 / 30.0)
 
+    def _cloud_bounds(self):
+        w = self.width if self.width > 10 else Window.width
+        h = self.height if self.height > 10 else Window.height
+        return w * 0.5, h - dp(125)
+
     def _make_item(self, depth, init_y=False):
-        w = max(Window.width, dp(360))
-        h = max(Window.height, dp(720))
-        cw = dp(44) * depth
-        ch = dp(20) * depth
+        cx, spawn_y = self._cloud_bounds()
+        cw = dp(42) * depth
+        ch = dp(19) * depth
+        spread = dp(95)
+        start_x = cx + random.uniform(-spread, spread) - cw * 0.5
         return {
             "depth": depth,
             "w": cw,
             "h": ch,
-            "base_x": random.uniform(dp(16), w - cw - dp(16)),
-            "x": 0.0,
-            "y": random.uniform(0, h) if init_y else h + random.uniform(dp(20), dp(140)),
-            "vy": dp(14 + 22 * depth),
+            "base_x": start_x,
+            "x": start_x,
+            "y": random.uniform(dp(40), spawn_y) if init_y else spawn_y - random.uniform(0, dp(20)),
+            "vy": dp(15 + 22 * depth),
             "phase": random.uniform(0, math.tau),
-            "freq": random.uniform(0.9, 1.6),
-            "amp": dp(14 + 26 * depth),
+            "freq": random.uniform(1.0, 1.7),
+            "amp": dp(14 + 24 * depth),
         }
 
     def _step(self, dt):
-        w = self.width if self.width > 10 else Window.width
         self.canvas.clear()
         with self.canvas:
             for it in self.items:
                 it["phase"] += it["freq"] * dt
                 it["y"] -= it["vy"] * dt
                 it["x"] = it["base_x"] + math.sin(it["phase"]) * it["amp"]
-                tilt = math.cos(it["phase"]) * 22.0
+                tilt = math.cos(it["phase"]) * 24.0
 
-                if it["y"] < -dp(50):
-                    new_it = self._make_item(it["depth"], init_y=False)
-                    new_it["base_x"] = random.uniform(dp(16), max(dp(40), w - new_it["w"] - dp(16)))
-                    it.update(new_it)
+                if it["y"] < -dp(45):
+                    it.update(self._make_item(it["depth"], init_y=False))
 
                 d = it["depth"]
                 cw, ch = it["w"], it["h"]
-                alpha = 0.08 + 0.34 * (d ** 1.6)
+                alpha = 0.09 + 0.36 * (d ** 1.5)
 
                 PushMatrix()
                 Translate(it["x"] + cw * 0.5, it["y"] + ch * 0.5, 0)
@@ -114,6 +117,65 @@ class FallingCouponsBg(Widget):
                 Line(points=[cx - r * 0.25, -r * 0.45, cx - r * 0.25, r * 0.45], width=max(0.9, 1.1 * d))
 
                 PopMatrix()
+class BtcCloudCoupon(Widget):
+    def __init__(self, **kwargs):
+        super().__init__(size_hint=(None, None), size=(dp(250), dp(112)), pos_hint={"center_x": 0.5}, **kwargs)
+        self.t = 0.0
+        self.lbl_b = Label(text="B", bold=True, font_size="28sp", color=(1, 1, 1, 1))
+        self.lbl_title = Label(text="LOT CLOUD", bold=True, font_size="17sp", color=(1, 1, 1, 1))
+        self.lbl_sub = Label(text="BTC POW GENERATOR", font_size="10sp", color=(1, 0.94, 0.82, 0.95))
+        self.add_widget(self.lbl_b)
+        self.add_widget(self.lbl_title)
+        self.add_widget(self.lbl_sub)
+        Clock.schedule_interval(self._animate, 1.0 / 30.0)
+
+    def _animate(self, dt):
+        self.t += dt
+        sway_x = math.sin(self.t * 1.3) * dp(6)
+        bob_y = math.cos(self.t * 1.8) * dp(4)
+        tilt = math.sin(self.t * 1.3) * 2.5
+
+        cx = self.center_x + sway_x
+        cy = self.center_y + bob_y
+
+        self.canvas.before.clear()
+        with self.canvas.before:
+            PushMatrix()
+            Translate(cx, cy, 0)
+            Rotate(angle=tilt, axis=(0, 0, 1))
+
+            # Мягкое золотистое свечение вокруг облака
+            Color(0.97, 0.58, 0.10, 0.16)
+            Ellipse(pos=(-dp(118), -dp(44)), size=(dp(236), dp(88)))
+
+            # Пышные верхние клубы облака
+            Color(0.95, 0.55, 0.09, 1.0)
+            Ellipse(pos=(-dp(96), -dp(24)), size=(dp(76), dp(68)))
+            Ellipse(pos=(-dp(46), -dp(12)), size=(dp(92), dp(74)))
+            Ellipse(pos=(dp(22), -dp(24)), size=(dp(74), dp(66)))
+
+            # Основная база купона-облака
+            RoundedRectangle(pos=(-dp(106), -dp(36)), size=(dp(212), dp(62)), radius=[dp(26)])
+
+            # Тонкая светлая обводка облака
+            Color(1.0, 0.84, 0.55, 0.55)
+            Line(rounded_rectangle=(-dp(106), -dp(36), dp(212), dp(62), dp(26)), width=1.2)
+
+            # Пунктирная линия отрыва купона справа
+            Color(0.14, 0.09, 0.03, 0.65)
+            Line(points=[dp(48), -dp(28), dp(48), dp(20)], width=1.3)
+
+            # Круг монеты Биткоина слева
+            Color(1, 1, 1, 0.22)
+            Ellipse(pos=(-dp(86), -dp(25)), size=(dp(44), dp(44)))
+            Color(1, 1, 1, 1)
+            Line(circle=(-dp(64), -dp(3), dp(21)), width=1.7)
+            PopMatrix()
+
+        self.lbl_b.center = (cx - dp(64), cy - dp(3))
+        self.lbl_title.center = (cx - dp(4), cy + dp(5))
+        self.lbl_sub.center = (cx - dp(4), cy - dp(14))
+
 class CardBox(BoxLayout):
     def __init__(self, bg=(0.09, 0.075, 0.058, 0.94), border=(0.35, 0.24, 0.11, 0.85), radius=14, **kwargs):
         super().__init__(**kwargs)
@@ -135,63 +197,20 @@ class CardBox(BoxLayout):
         self._r_bg.pos = self.pos
         self._r_bg.size = self.size
         self._r_bd.rounded_rectangle = (self.x, self.y, self.width, self.height, self.rad)
-
-class CouponBadge(BoxLayout):
-    def __init__(self, **kwargs):
-        super().__init__(orientation="horizontal", size_hint=(None, None), size=(dp(146), dp(46)), padding=[dp(8), dp(4)], spacing=dp(6), **kwargs)
-        with self.canvas.before:
-            Color(0.95, 0.55, 0.09, 1)
-            self._bg = RoundedRectangle(pos=self.pos, size=self.size, radius=[dp(9)])
-            Color(0.12, 0.08, 0.04, 0.65)
-            self._dash = Line(points=[], width=1.2)
-        self.bind(pos=self._upd, size=self._upd)
-
-        coin = Widget(size_hint=(None, None), size=(dp(28), dp(28)), pos_hint={"center_y": 0.5})
-        with coin.canvas:
-            Color(1, 1, 1, 1)
-            self._circle = Line(circle=(0, 0, dp(12)), width=1.5)
-        coin_lbl = Label(text="B", bold=True, font_size="14sp", color=(1, 1, 1, 1))
-        coin.add_widget(coin_lbl)
-        coin.bind(pos=lambda w, _: (
-            setattr(self._circle, "circle", (w.center_x, w.center_y, dp(12))),
-            setattr(coin_lbl, "center", w.center),
-        ))
-        self.add_widget(coin)
-
-        mid = BoxLayout(orientation="vertical", size_hint_x=0.55)
-        mid.add_widget(Label(text="LOT", bold=True, font_size="13sp", color=(1, 1, 1, 1), halign="left", valign="bottom"))
-        mid.add_widget(Label(text="BTC COUPON", font_size="7.5sp", color=(1, 0.94, 0.82, 0.95), halign="left", valign="top"))
-        for lbl in mid.children:
-            lbl.bind(size=lbl.setter("text_size"))
-        self.add_widget(mid)
-
-        right = BoxLayout(orientation="vertical", size_hint_x=0.45)
-        right.add_widget(Label(text="TICKET", bold=True, font_size="8sp", color=(1, 1, 1, 0.95), halign="center", valign="bottom"))
-        right.add_widget(Label(text="1000 LOT", bold=True, font_size="8sp", color=(1, 0.95, 0.8, 1), halign="center", valign="top"))
-        for lbl in right.children:
-            lbl.bind(size=lbl.setter("text_size"))
-        self.add_widget(right)
-
-    def _upd(self, *_):
-        self._bg.pos = self.pos
-        self._bg.size = self.size
-        dx = self.x + self.width * 0.65
-        self._dash.points = [dx, self.y + dp(4), dx, self.top - dp(4)]
-
 class PilotButton(ButtonBehavior, CardBox):
     def __init__(self, **kwargs):
         super().__init__(
             orientation="horizontal",
             bg=(0.24, 0.16, 0.07, 0.96),
             border=(0.95, 0.56, 0.10, 0.95),
-            radius=12,
-            padding=[dp(12), dp(10)],
-            spacing=dp(8),
+            radius=15,
+            padding=[dp(16), dp(12)],
+            spacing=dp(12),
             size_hint_y=None,
-            height=dp(64),
+            height=dp(72),
             **kwargs
         )
-        dot_box = Widget(size_hint=(None, None), size=(dp(12), dp(12)), pos_hint={"center_y": 0.5})
+        dot_box = Widget(size_hint=(None, None), size=(dp(14), dp(14)), pos_hint={"center_y": 0.5})
         with dot_box.canvas:
             self._dot_c = Color(0.97, 0.58, 0.10, 1)
             self._dot = Ellipse(pos=dot_box.pos, size=dot_box.size)
@@ -199,15 +218,15 @@ class PilotButton(ButtonBehavior, CardBox):
         self.add_widget(dot_box)
 
         txt_col = BoxLayout(orientation="vertical", spacing=dp(2))
-        self.main_lbl = Label(text="ВКЛЮЧИТЬ АВТОПИЛОТ", bold=True, font_size="13.5sp", color=(0.98, 0.65, 0.15, 1), halign="left", valign="bottom")
-        self.sub_lbl = Label(text="Отправляет 1 билет каждый раунд", font_size="11sp", color=(0.75, 0.72, 0.68, 1), halign="left", valign="top")
+        self.main_lbl = Label(text="ВКЛЮЧИТЬ АВТОПИЛОТ", bold=True, font_size="15sp", color=(0.98, 0.65, 0.15, 1), halign="left", valign="bottom")
+        self.sub_lbl = Label(text="Отправляет 1 билет каждый раунд", font_size="11.5sp", color=(0.75, 0.72, 0.68, 1), halign="left", valign="top")
         self.main_lbl.bind(size=self.main_lbl.setter("text_size"))
         self.sub_lbl.bind(size=self.sub_lbl.setter("text_size"))
         txt_col.add_widget(self.main_lbl)
         txt_col.add_widget(self.sub_lbl)
         self.add_widget(txt_col)
 
-        self.state_lbl = Label(text="Старт", bold=True, font_size="12.5sp", color=(0.98, 0.65, 0.15, 1), size_hint_x=None, width=dp(62), halign="right", valign="middle")
+        self.state_lbl = Label(text="Старт", bold=True, font_size="13.5sp", color=(0.98, 0.65, 0.15, 1), size_hint_x=None, width=dp(68), halign="right", valign="middle")
         self.state_lbl.bind(size=self.state_lbl.setter("text_size"))
         self.add_widget(self.state_lbl)
 
@@ -226,6 +245,7 @@ class PilotButton(ButtonBehavior, CardBox):
             self.main_lbl.color = (0.98, 0.65, 0.15, 1)
             self.state_lbl.text = "Старт"
             self.state_lbl.color = (0.98, 0.65, 0.15, 1)
+
 class LOTMinerApp(App):
     def build(self):
         self.running = False
@@ -233,38 +253,37 @@ class LOTMinerApp(App):
         self.cfg_file = os.path.join(self.user_data_dir, "lot_cfg.json")
 
         root = FloatLayout()
-        root.add_widget(FallingCouponsBg(count=9))
+        root.add_widget(FallingCouponsBg(count=10))
 
-        screen = BoxLayout(orientation="vertical", padding=[dp(14), dp(18), dp(14), dp(18)], spacing=dp(14))
+        screen = BoxLayout(orientation="vertical", padding=[dp(16), dp(16), dp(16), dp(20)], spacing=dp(12))
 
-        header = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(52), spacing=dp(10))
-        header.add_widget(CouponBadge(pos_hint={"center_y": 0.5}))
+        # Верхняя панель со скоростью и билетами
+        top_bar = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(32))
+        pill_t = CardBox(bg=(0.11, 0.09, 0.06, 0.92), border=(0.45, 0.30, 0.12, 0.85), radius=14, size_hint=(None, None), size=(dp(124), dp(30)), padding=[dp(10), 0])
+        self.tickets_lbl = Label(text="Билетов: 0", bold=True, font_size="12sp", color=(0.98, 0.72, 0.22, 1))
+        pill_t.add_widget(self.tickets_lbl)
 
-        title_lbl = Label(text="LOT AUTO", bold=True, font_size="18sp", color=(1, 1, 1, 1), halign="left", valign="middle")
-        title_lbl.bind(size=title_lbl.setter("text_size"))
-        header.add_widget(title_lbl)
-
-        pill = CardBox(bg=(0.07, 0.22, 0.16, 0.94), border=(0.16, 0.55, 0.38, 0.85), radius=14, size_hint=(None, None), size=(dp(102), dp(30)), pos_hint={"center_y": 0.5}, padding=[dp(8), 0])
+        pill_s = CardBox(bg=(0.07, 0.22, 0.16, 0.94), border=(0.16, 0.55, 0.38, 0.85), radius=14, size_hint=(None, None), size=(dp(104), dp(30)), padding=[dp(8), 0])
         self.speed_pill = Label(text="0.0 kH/s", bold=True, font_size="12sp", color=(0.25, 0.88, 0.55, 1))
-        pill.add_widget(self.speed_pill)
-        header.add_widget(pill)
-        screen.add_widget(header)
+        pill_s.add_widget(self.speed_pill)
 
-        card = CardBox(orientation="vertical", bg=(0.085, 0.070, 0.055, 0.90), border=(0.38, 0.26, 0.12, 0.85), radius=16, padding=dp(16), spacing=dp(14), size_hint_y=None)
-        card.bind(minimum_height=card.setter("height"))
+        top_bar.add_widget(pill_t)
+        top_bar.add_widget(Widget())
+        top_bar.add_widget(pill_s)
+        screen.add_widget(top_bar)
 
-        stat_row = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(26))
-        l_stat = Label(text="Отправлено билетов:", font_size="13.5sp", color=(0.78, 0.74, 0.68, 1), halign="left", valign="middle")
-        l_stat.bind(size=l_stat.setter("text_size"))
-        self.tickets_lbl = Label(text="0 шт.", bold=True, font_size="16sp", color=(0.25, 0.88, 0.55, 1), size_hint_x=None, width=dp(80), halign="right", valign="middle")
-        self.tickets_lbl.bind(size=self.tickets_lbl.setter("text_size"))
-        stat_row.add_widget(l_stat)
-        stat_row.add_widget(self.tickets_lbl)
-        card.add_widget(stat_row)
+        # Верхняя зона: Облако-купон BTC
+        cloud_zone = BoxLayout(orientation="vertical", size_hint_y=0.36)
+        cloud_zone.add_widget(Widget())
+        cloud_zone.add_widget(BtcCloudCoupon())
+        cloud_zone.add_widget(Widget())
+        screen.add_widget(cloud_zone)
 
-        addr_cap = Label(text="Ваш Биткоин-адрес (кубышка LOT):", font_size="13sp", color=(0.82, 0.78, 0.72, 1), size_hint_y=None, height=dp(22), halign="left", valign="middle")
+        # Центр экрана: Место для адреса BTC
+        wallet_card = CardBox(orientation="vertical", bg=(0.085, 0.070, 0.055, 0.92), border=(0.38, 0.26, 0.12, 0.85), radius=16, padding=dp(14), spacing=dp(8), size_hint_y=None, height=dp(96))
+        addr_cap = Label(text="Ваш Биткоин-адрес (кубышка LOT):", font_size="13sp", color=(0.86, 0.82, 0.75, 1), size_hint_y=None, height=dp(20), halign="left", valign="middle")
         addr_cap.bind(size=addr_cap.setter("text_size"))
-        card.add_widget(addr_cap)
+        wallet_card.add_widget(addr_cap)
 
         self.addr_input = TextInput(
             text=self.load_wallet(),
@@ -274,22 +293,25 @@ class LOTMinerApp(App):
             background_normal="",
             background_active="",
             background_disabled_normal="",
-            background_color=(0.045, 0.040, 0.035, 0.95),
+            background_color=(0.045, 0.040, 0.035, 0.96),
             foreground_color=(0.96, 0.94, 0.90, 1),
             disabled_foreground_color=(0.85, 0.80, 0.72, 1),
             hint_text_color=(0.48, 0.45, 0.40, 1),
             cursor_color=(0.97, 0.58, 0.10, 1),
-            padding=[dp(12), dp(13)],
+            padding=[dp(12), dp(12)],
             size_hint_y=None,
-            height=dp(48),
+            height=dp(44),
         )
-        card.add_widget(self.addr_input)
+        wallet_card.add_widget(self.addr_input)
+        screen.add_widget(wallet_card)
 
+        # Чуть ниже центра: Кнопка запуска
         self.pilot_btn = PilotButton()
         self.pilot_btn.bind(on_press=self.toggle_mining)
-        card.add_widget(self.pilot_btn)
+        screen.add_widget(self.pilot_btn)
 
-        log_box = CardBox(bg=(0.045, 0.040, 0.035, 0.92), border=(0.24, 0.18, 0.10, 0.75), radius=10, padding=dp(12), size_hint_y=None, height=dp(115))
+        # Нижняя зона: Лог статуса
+        log_box = CardBox(bg=(0.045, 0.040, 0.035, 0.92), border=(0.24, 0.18, 0.10, 0.75), radius=12, padding=dp(12), size_hint_y=0.22)
         self.log_lbl = Label(
             text=f"[{time.strftime('%H:%M:%S')}] Готов к работе. Узел LOT: {SERVER_URL}",
             font_size="12.5sp",
@@ -299,13 +321,10 @@ class LOTMinerApp(App):
         )
         self.log_lbl.bind(size=self.log_lbl.setter("text_size"))
         log_box.add_widget(self.log_lbl)
-        card.add_widget(log_box)
+        screen.add_widget(log_box)
 
-        screen.add_widget(card)
-        screen.add_widget(Widget())
         root.add_widget(screen)
         return root
-
     def on_stop(self):
         self.running = False
         set_android_wakelock(False)
@@ -334,8 +353,9 @@ class LOTMinerApp(App):
             if log_text is not None:
                 self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] {log_text}"
             if tickets is not None:
-                self.tickets_lbl.text = f"{tickets} шт."
+                self.tickets_lbl.text = f"Билетов: {tickets}"
         Clock.schedule_once(_upd, 0)
+
     def toggle_mining(self, _instance):
         if not self.running:
             addr = self.addr_input.text.strip()
