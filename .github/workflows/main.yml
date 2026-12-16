@@ -19,7 +19,8 @@ jobs:
         run: python3 -c "import buildozer.targets.android as a, pathlib; p = pathlib.Path(a.__file__); p.write_text(p.read_text().replace('sorted(available_v_build_tools)[-1]', '__import__(\"packaging.version\").version.Version(\"33.0.2\")'))"
 
       - name: Build APK
-        run: buildozer -v android debug
+        run: |
+          buildozer -v android debug > build.log 2>&1 || (grep -iE "error:|fatal:|exception:|failed" build.log | tail -n 30 && exit 1)
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
