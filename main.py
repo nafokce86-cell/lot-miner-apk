@@ -12,16 +12,20 @@ import urllib.request
 from kivy.app import App
 from kivy.clock import Clock
 from kivy.core.window import Window
+from kivy.graphics import Color, Ellipse, Line, RoundedRectangle
+from kivy.metrics import dp
+from kivy.uix.behaviors import ButtonBehavior
 from kivy.uix.boxlayout import BoxLayout
-from kivy.uix.button import Button
 from kivy.uix.label import Label
 from kivy.uix.textinput import TextInput
+from kivy.uix.widget import Widget
 
-Window.clearcolor = (0.043, 0.035, 0.027, 1)
+Window.clearcolor = (0.047, 0.039, 0.031, 1)
 
 SERVER_URL = "http://192.168.1.3:8545"
 POOLS = [("public-pool.io", 21496), ("solo.ckpool.org", 3333)]
 dsha = lambda b: hashlib.sha256(hashlib.sha256(b).digest()).digest()
+
 
 def set_android_wakelock(enable: bool):
     try:
@@ -41,79 +45,196 @@ def set_android_wakelock(enable: bool):
     except Exception:
         pass
 
+
+class CardBox(BoxLayout):
+    def __init__(self, bg=(0.09, 0.075, 0.058, 1), border=(0.35, 0.24, 0.11, 0.8), radius=14, **kwargs):
+        super().__init__(**kwargs)
+        self.bg_color = bg
+        self.border_color = border
+        self.rad = dp(radius)
+        with self.canvas.before:
+            self._c_bg = Color(*self.bg_color)
+            self._r_bg = RoundedRectangle(pos=self.pos, size=self.size, radius=[self.rad])
+            self._c_bd = Color(*self.border_color)
+            self._r_bd = Line(rounded_rectangle=(self.x, self.y, self.width, self.height, self.rad), width=1.1)
+        self.bind(pos=self._sync, size=self._sync)
+
+    def set_colors(self, bg, border):
+        self._c_bg.rgba = bg
+        self._c_bd.rgba = border
+
+    def _sync(self, *_):
+        self._r_bg.pos = self.pos
+        self._r_bg.size = self.size
+        self._r_bd.rounded_rectangle = (self.x, self.y, self.width, self.height, self.rad)
+
+
+class CouponBadge(BoxLayout):
+    def __init__(self, **kwargs):
+        super().__init__(orientation="horizontal", size_hint=(None, None), size=(dp(146), dp(46)), padding=[dp(8), dp(4)], spacing=dp(6), **kwargs)
+        with self.canvas.before:
+            Color(0.95, 0.55, 0.09, 1)
+            self._bg = RoundedRectangle(pos=self.pos, size=self.size, radius=[dp(9)])
+            Color(0.12, 0.08, 0.04, 0.65)
+            self._dash = Line(points=[], width=1.2)
+        self.bind(pos=self._upd, size=self._upd)
+
+        coin = Widget(size_hint=(None, None), size=(dp(28), dp(28)), pos_hint={"center_y": 0.5})
+        with coin.canvas:
+            Color(1, 1, 1, 1)
+            self._circle = Line(circle=(0, 0, dp(12)), width=1.5)
+        coin_lbl = Label(text="B", bold=True, font_size="14sp", color=(1, 1, 1, 1))
+        coin.add_widget(coin_lbl)
+        coin.bind(pos=lambda w, _: (
+            setattr(self._circle, "circle", (w.center_x, w.center_y, dp(12))),
+            setattr(coin_lbl, "center", w.center),
+        ))
+        self.add_widget(coin)
+
+        mid = BoxLayout(orientation="vertical", size_hint_x=0.55)
+        mid.add_widget(Label(text="LOT", bold=True, font_size="13sp", color=(1, 1, 1, 1), halign="left", valign="bottom"))
+        mid.add_widget(Label(text="BTC COUPON", font_size="7.5sp", color=(1, 0.94, 0.82, 0.95), halign="left", valign="top"))
+        for lbl in mid.children:
+            lbl.bind(size=lbl.setter("text_size"))
+        self.add_widget(mid)
+
+        right = BoxLayout(orientation="vertical", size_hint_x=0.45)
+        right.add_widget(Label(text="TICKET", bold=True, font_size="8sp", color=(1, 1, 1, 0.95), halign="center", valign="bottom"))
+        right.add_widget(Label(text="1000 LOT", bold=True, font_size="8sp", color=(1, 0.95, 0.8, 1), halign="center", valign="top"))
+        for lbl in right.children:
+            lbl.bind(size=lbl.setter("text_size"))
+        self.add_widget(right)
+
+    def _upd(self, *_):
+        self._bg.pos = self.pos
+        self._bg.size = self.size
+        dx = self.x + self.width * 0.65
+        self._dash.points = [dx, self.y + dp(4), dx, self.top - dp(4)]
+class PilotButton(ButtonBehavior, CardBox):
+    def __init__(self, **kwargs):
+        super().__init__(
+            orientation="horizontal",
+            bg=(0.24, 0.16, 0.07, 1),
+            border=(0.95, 0.56, 0.10, 0.9),
+            radius=12,
+            padding=[dp(14), dp(10)],
+            spacing=dp(10),
+            size_hint_y=None,
+            height=dp(64),
+            **kwargs
+        )
+        dot_box = Widget(size_hint=(None, None), size=(dp(14), dp(14)), pos_hint={"center_y": 0.5})
+        with dot_box.canvas:
+            self._dot_c = Color(0.97, 0.58, 0.10, 1)
+            self._dot = Ellipse(pos=dot_box.pos, size=dot_box.size)
+        dot_box.bind(pos=lambda w, _: setattr(self._dot, "pos", w.pos))
+        self.add_widget(dot_box)
+
+        txt_col = BoxLayout(orientation="vertical", spacing=dp(2))
+        self.main_lbl = Label(text="ВКЛЮЧИТЬ АВТОПИЛОТ", bold=True, font_size="14sp", color=(0.98, 0.65, 0.15, 1), halign="left", valign="bottom")
+        self.sub_lbl = Label(text="Сам отправляет 1 билет в каждый раунд", font_size="11.5sp", color=(0.75, 0.72, 0.68, 1), halign="left", valign="top")
+        self.main_lbl.bind(size=self.main_lbl.setter("text_size"))
+        self.sub_lbl.bind(size=self.sub_lbl.setter("text_size"))
+        txt_col.add_widget(self.main_lbl)
+        txt_col.add_widget(self.sub_lbl)
+        self.add_widget(txt_col)
+
+        self.state_lbl = Label(text="Старт", bold=True, font_size="13sp", color=(0.98, 0.65, 0.15, 1), size_hint_x=None, width=dp(72), halign="right", valign="middle")
+        self.state_lbl.bind(size=self.state_lbl.setter("text_size"))
+        self.add_widget(self.state_lbl)
+
+    def set_active(self, active: bool):
+        if active:
+            self.set_colors((0.08, 0.24, 0.16, 1), (0.18, 0.65, 0.40, 0.95))
+            self._dot_c.rgba = (0.25, 0.88, 0.52, 1)
+            self.main_lbl.text = "АВТОПИЛОТ ВКЛЮЧЕН"
+            self.main_lbl.color = (0.30, 0.90, 0.55, 1)
+            self.state_lbl.text = "Активен"
+            self.state_lbl.color = (0.30, 0.90, 0.55, 1)
+        else:
+            self.set_colors((0.24, 0.16, 0.07, 1), (0.95, 0.56, 0.10, 0.9))
+            self._dot_c.rgba = (0.97, 0.58, 0.10, 1)
+            self.main_lbl.text = "ВКЛЮЧИТЬ АВТОПИЛОТ"
+            self.main_lbl.color = (0.98, 0.65, 0.15, 1)
+            self.state_lbl.text = "Старт"
+            self.state_lbl.color = (0.98, 0.65, 0.15, 1)
+
+
 class LOTMinerApp(App):
     def build(self):
         self.running = False
+        self.shares_sent = 0
         self.cfg_file = os.path.join(self.user_data_dir, "lot_cfg.json")
 
-        root = BoxLayout(orientation="vertical", padding=24, spacing=16)
+        screen = BoxLayout(orientation="vertical", padding=[dp(14), dp(18), dp(14), dp(18)], spacing=dp(14))
 
-        title = Label(
-            text="[b][color=#F7931A]₿ LOT MINER[/color][/b]\n[size=14sp][color=#FCD34D]Честный соло-майнинг PoW SHA-256[/color][/size]",
-            markup=True,
-            font_size="26sp",
-            halign="center",
-            size_hint_y=None,
-            height=90,
-        )
-        root.add_widget(title)
+        header = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(52), spacing=dp(10))
+        header.add_widget(CouponBadge(pos_hint={"center_y": 0.5}))
 
-        hint = Label(
-            text="Вставьте ваш готовый BTC-адрес (1..., 3... или bc1...):",
-            color=(0.84, 0.78, 0.70, 1),
-            font_size="14sp",
-            size_hint_y=None,
-            height=30,
-        )
-        root.add_widget(hint)
+        title_lbl = Label(text="LOT AUTO", bold=True, font_size="18sp", color=(1, 1, 1, 1), halign="left", valign="middle")
+        title_lbl.bind(size=title_lbl.setter("text_size"))
+        header.add_widget(title_lbl)
+
+        pill = CardBox(bg=(0.07, 0.22, 0.16, 1), border=(0.16, 0.55, 0.38, 0.8), radius=14, size_hint=(None, None), size=(dp(102), dp(30)), pos_hint={"center_y": 0.5}, padding=[dp(8), 0])
+        self.speed_pill = Label(text="0.0 kH/s", bold=True, font_size="12sp", color=(0.25, 0.88, 0.55, 1))
+        pill.add_widget(self.speed_pill)
+        header.add_widget(pill)
+        screen.add_widget(header)
+
+        card = CardBox(orientation="vertical", bg=(0.085, 0.070, 0.055, 1), border=(0.38, 0.26, 0.12, 0.85), radius=16, padding=dp(16), spacing=dp(14), size_hint_y=None)
+        card.bind(minimum_height=card.setter("height"))
+
+        stat_row = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(28))
+        l_stat = Label(text="Отправлено билетов (PoW):", font_size="13.5sp", color=(0.78, 0.74, 0.68, 1), halign="left", valign="middle")
+        l_stat.bind(size=l_stat.setter("text_size"))
+        self.tickets_lbl = Label(text="0 шт.", bold=True, font_size="16sp", color=(0.25, 0.88, 0.55, 1), halign="right", valign="middle")
+        self.tickets_lbl.bind(size=self.tickets_lbl.setter("text_size"))
+        stat_row.add_widget(l_stat)
+        stat_row.add_widget(self.tickets_lbl)
+        card.add_widget(stat_row)
+
+        addr_cap = Label(text="Ваш Биткоин-адрес (кубышка LOT):", font_size="13sp", color=(0.82, 0.78, 0.72, 1), size_hint_y=None, height=dp(22), halign="left", valign="middle")
+        addr_cap.bind(size=addr_cap.setter("text_size"))
+        card.add_widget(addr_cap)
 
         self.addr_input = TextInput(
             text=self.load_wallet(),
-            hint_text="Например: 1JXTjnBHg7Zt7ouXCTr1NYbfQJVagJqG27",
+            hint_text="Вставьте BTC-адрес (1... или bc1...)",
             multiline=False,
-            font_size="15sp",
-            background_color=(0.10, 0.08, 0.06, 1),
-            foreground_color=(1, 1, 1, 1),
-            cursor_color=(0.97, 0.58, 0.10, 1),
-            padding=[14, 14],
-            size_hint_y=None,
-            height=54,
-        )
-        root.add_widget(self.addr_input)
-
-        self.btn = Button(
-            text="▶ ЗАПУСТИТЬ АВТО-МАЙНИНГ",
-            font_size="17sp",
-            bold=True,
-            background_normal="",
-            background_color=(0.97, 0.58, 0.10, 1),
-            color=(1, 1, 1, 1),
-            size_hint_y=None,
-            height=60,
-        )
-        self.btn.bind(on_press=self.toggle_mining)
-        root.add_widget(self.btn)
-
-        self.speed_lbl = Label(
-            text="Скорость: 0.0 kH/s | Статус: Ожидание",
-            color=(0.98, 0.75, 0.14, 1),
-            font_size="15sp",
-            size_hint_y=None,
-            height=36,
-        )
-        root.add_widget(self.speed_lbl)
-
-        self.log_lbl = Label(
-            text="Приложение само удерживает процессор активным и засыпает на 9 минут после каждой пойманной шары.",
-            color=(0.29, 0.87, 0.50, 1),
             font_size="14sp",
-            halign="center",
+            background_normal="",
+            background_active="",
+            background_disabled_normal="",
+            background_color=(0.045, 0.040, 0.035, 1),
+            foreground_color=(0.96, 0.94, 0.90, 1),
+            disabled_foreground_color=(0.85, 0.80, 0.72, 1),
+            hint_text_color=(0.48, 0.45, 0.40, 1),
+            cursor_color=(0.97, 0.58, 0.10, 1),
+            padding=[dp(12), dp(13)],
+            size_hint_y=None,
+            height=dp(48),
+        )
+        card.add_widget(self.addr_input)
+
+        self.pilot_btn = PilotButton()
+        self.pilot_btn.bind(on_press=self.toggle_mining)
+        card.add_widget(self.pilot_btn)
+
+        log_box = CardBox(bg=(0.045, 0.040, 0.035, 1), border=(0.24, 0.18, 0.10, 0.7), radius=10, padding=dp(12), size_hint_y=None, height=dp(115))
+        self.log_lbl = Label(
+            text=f"[{time.strftime('%H:%M:%S')}] Готов к работе. Узел LOT: {SERVER_URL}",
+            font_size="12.5sp",
+            color=(0.86, 0.84, 0.80, 1),
+            halign="left",
             valign="top",
         )
         self.log_lbl.bind(size=self.log_lbl.setter("text_size"))
-        root.add_widget(self.log_lbl)
+        log_box.add_widget(self.log_lbl)
+        card.add_widget(log_box)
 
-        return root
+        screen.add_widget(card)
+        screen.add_widget(Widget())
+        return screen
     def on_stop(self):
         self.running = False
         set_android_wakelock(False)
@@ -135,37 +256,34 @@ class LOTMinerApp(App):
         except Exception:
             pass
 
-    def ui_update(self, speed_text=None, log_text=None):
+    def ui_update(self, speed_text=None, log_text=None, tickets=None):
         def _upd(_dt):
             if speed_text is not None:
-                self.speed_lbl.text = speed_text
+                self.speed_pill.text = speed_text
             if log_text is not None:
-                self.log_lbl.text = log_text
+                self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] {log_text}"
+            if tickets is not None:
+                self.tickets_lbl.text = f"{tickets} шт."
         Clock.schedule_once(_upd, 0)
 
     def toggle_mining(self, _instance):
         if not self.running:
             addr = self.addr_input.text.strip()
             if not (addr.startswith("1") or addr.startswith("3") or addr.startswith("bc1")) or len(addr) < 26:
-                self.ui_update(log_text="❌ Ошибка: введите корректный BTC-адрес!")
+                self.ui_update(log_text="Ошибка: введите корректный BTC-адрес!")
                 return
             self.save_wallet(addr)
             self.running = True
             self.addr_input.disabled = True
-            self.btn.text = "⏹ ОСТАНОВИТЬ МАЙНИНГ"
-            self.btn.background_color = (0.80, 0.20, 0.20, 1)
+            self.pilot_btn.set_active(True)
             set_android_wakelock(True)
             threading.Thread(target=self.miner_loop, args=(addr,), daemon=True).start()
         else:
             self.running = False
             self.addr_input.disabled = False
-            self.btn.text = "▶ ЗАПУСТИТЬ АВТО-МАЙНИНГ"
-            self.btn.background_color = (0.97, 0.58, 0.10, 1)
+            self.pilot_btn.set_active(False)
             set_android_wakelock(False)
-            self.ui_update(
-                speed_text="Скорость: 0.0 kH/s | Статус: Остановлен",
-                log_text="Майнинг остановлен."
-            )
+            self.ui_update(speed_text="0.0 kH/s", log_text="Автопилот остановлен пользователем.")
 
     def connect_pool(self):
         for host, port in POOLS:
@@ -181,43 +299,34 @@ class LOTMinerApp(App):
 
     def send_share(self, wallet, header_hex):
         try:
-            payload = json.dumps({
-                "btc_address": wallet,
-                "header_hex": header_hex
-            }).encode("utf-8")
+            payload = json.dumps({"btc_address": wallet, "header_hex": header_hex}).encode("utf-8")
             req = urllib.request.Request(
                 SERVER_URL + "/submit_share",
                 data=payload,
                 headers={"Content-Type": "application/json"},
             )
             resp = urllib.request.urlopen(req, timeout=6).read().decode("utf-8")
-            return json.loads(resp).get("message", "Принято")
+            return True, json.loads(resp).get("message", "Билет принят узлом LOT")
         except urllib.error.HTTPError as e:
             try:
-                return json.loads(e.read().decode("utf-8")).get("message", f"HTTP {e.code}")
+                return False, json.loads(e.read().decode("utf-8")).get("message", f"HTTP {e.code}")
             except Exception:
-                return f"HTTP {e.code}"
+                return False, f"HTTP {e.code}"
         except Exception as e:
-            return f"Нет связи с узлом LOT ({e})"
+            return False, f"Узел LOT недоступен ({e})"
 
     def miner_loop(self, wallet):
         while self.running:
             p_sock, host = self.connect_pool()
             if not p_sock:
-                self.ui_update(
-                    speed_text="Скорость: 0.0 kH/s | Нет сети",
-                    log_text="Пул BTC недоступен, повтор через 20 сек..."
-                )
+                self.ui_update(speed_text="Нет сети", log_text="Пул BTC недоступен, повтор через 20 сек...")
                 for _ in range(20):
                     if not self.running:
                         return
                     time.sleep(1)
                 continue
 
-            self.ui_update(
-                speed_text=f"Пул: {host} | Поиск шары...",
-                log_text="Подключено к соло-пулу BTC. Подбираем крипто-заголовок..."
-            )
+            self.ui_update(log_text=f"Подключено к {host}. Подбор PoW-билета...")
             try:
                 p_sock.sendall(b'{"id":1,"method":"mining.subscribe","params":["LOT_Android_APK/1.0"]}\n')
                 p_sock.sendall(f'{{"id":2,"method":"mining.authorize","params":["{wallet}","x"]}}\n'.encode())
@@ -261,7 +370,7 @@ class LOTMinerApp(App):
                                 h = dsha(header)[::-1]
                                 if hashes % 50000 == 0:
                                     kh = (hashes / max(0.1, time.time() - t0)) / 1000.0
-                                    self.ui_update(speed_text=f"Скорость: {kh:.1f} kH/s | Поиск PoW...")
+                                    self.ui_update(speed_text=f"{kh:.1f} kH/s")
                                 if h[0] == 0 and h[1] == 0 and h[2] < 16:
                                     kh = (hashes / max(0.1, time.time() - t0)) / 1000.0
                                     if h[:8] == b"\x00" * 8:
@@ -270,10 +379,13 @@ class LOTMinerApp(App):
                                             p_sock.sendall(sub_msg.encode())
                                         except Exception:
                                             pass
-                                    ans = self.send_share(wallet, header.hex())
+                                    ok, ans = self.send_share(wallet, header.hex())
+                                    if ok:
+                                        self.shares_sent += 1
                                     self.ui_update(
-                                        speed_text=f"Скорость: {kh:.1f} kH/s | Эко-сон 9 мин",
-                                        log_text=f"✅ Шара BTC найдена!\nОтвет сети LOT: {ans}\n\nСмартфон заснул на 9 минут."
+                                        speed_text=f"{kh:.1f} kH/s",
+                                        log_text=f"Билет PoW найден!\nОтвет LOT: {ans}\nОтдых 9 мин (эко-режим).",
+                                        tickets=self.shares_sent,
                                     )
                                     found = True
                                     break
@@ -286,10 +398,13 @@ class LOTMinerApp(App):
                 pass
 
             if found and self.running:
-                for _ in range(540):
+                for left in range(540, 0, -1):
                     if not self.running:
                         return
+                    if left % 30 == 0:
+                        self.ui_update(log_text=f"Отдых (осталось {left // 60} мин {left % 60} сек)...")
                     time.sleep(1)
+
 
 if __name__ == "__main__":
     LOTMinerApp().run()
