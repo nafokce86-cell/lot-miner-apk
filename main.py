@@ -23,7 +23,6 @@ SERVER_URL = "http://192.168.1.3:8545"
 POOLS = [("public-pool.io", 21496), ("solo.ckpool.org", 3333)]
 dsha = lambda b: hashlib.sha256(hashlib.sha256(b).digest()).digest()
 
-
 def set_android_wakelock(enable: bool):
     try:
         from jnius import autoclass
@@ -41,7 +40,6 @@ def set_android_wakelock(enable: bool):
             del set_android_wakelock.wl
     except Exception:
         pass
-
 
 class LOTMinerApp(App):
     def build(self):
@@ -292,7 +290,6 @@ class LOTMinerApp(App):
                     if not self.running:
                         return
                     time.sleep(1)
-
 
 if __name__ == "__main__":
     LOTMinerApp().run()
