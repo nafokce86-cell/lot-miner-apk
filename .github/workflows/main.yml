@@ -15,8 +15,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Update Buildozer
-        run: pip install --upgrade git+https://github.com
+      - name: Fix Buildozer build-tools 38.0.0rc1 bug
+        run: |
+          python3 -c "import buildozer.targets.android as a, pathlib; p = pathlib.Path(a.__file__); txt = p.read_text(); p.write_text(txt.replace('build-tools;', 'build-tools;33.0.2 #'))"
 
       - name: Build APK
         run: buildozer -v android debug
