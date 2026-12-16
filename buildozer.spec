@@ -11,6 +11,7 @@ fullscreen = 0
 android.permissions = INTERNET,WAKE_LOCK,ACCESS_NETWORK_STATE
 android.api = 33
 android.minapi = 24
+android.ndk = 25b
 android.build_tools = 33.0.2
 android.accept_sdk_license = True
 android.archs = arm64-v8a
