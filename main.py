@@ -380,6 +380,7 @@ class CubeActionButton(ButtonBehavior, CardBox):
             self.state_lbl.text = "Пуск"
             self.state_lbl.color = (0.98, 0.65, 0.15, 1)
 
+
 class LOTMinerApp(App):
     def build(self):
         self.running = False
@@ -462,6 +463,7 @@ class LOTMinerApp(App):
         root.add_widget(screen)
         threading.Thread(target=self.sync_loop, daemon=True).start()
         return root
+
 
     def open_p2p_popup(self, _instance):
         box = BoxLayout(orientation="vertical", padding=dp(12), spacing=dp(8))
@@ -563,3 +565,170 @@ class LOTMinerApp(App):
             if prog is not None:
                 self.prog_bar.set_progress(prog, prog_col)
         Clock.schedule_once(_upd, 0)
+
+    def toggle_mining(self, _instance):
+        if not self.running:
+            addr = self.addr_input.text.strip()
+            if not (addr.startswith("1") or addr.startswith("3") or addr.startswith("bc1")) or len(addr) < 26:
+                self.ui_update(log_text="Ошибка: введите корректный BTC-адрес!")
+                return
+            self.save_wallet(addr)
+            self.running = True
+            self.cube_widget.active = True
+            self.addr_input.disabled = True
+            self.pilot_btn.set_active(True)
+            set_android_background_mode(True)
+            threading.Thread(target=self.fetch_lot_stats, daemon=True).start()
+            threading.Thread(target=self.pool_reader_loop, args=(addr,), daemon=True).start()
+            for tid in range(MINER_THREADS):
+                threading.Thread(target=self.hash_worker_loop, args=(addr, tid), daemon=True).start()
+        else:
+            self.running = False
+            self.cube_widget.active = False
+            self.addr_input.disabled = False
+            self.pilot_btn.set_active(False)
+            set_android_background_mode(False)
+            if self.pool_sock:
+                try:
+                    self.pool_sock.close()
+                except Exception:
+                    pass
+            self.ui_update(speed_text="0.0 kH/s", log_text="Блок остановлен.", prog=0.0)
+
+    def connect_pool(self):
+        for host, port in POOLS:
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.settimeout(8)
+                s.connect((host, port))
+                s.settimeout(0.25)
+                return s, host
+            except Exception:
+                continue
+        return None, ""
+
+    def pool_reader_loop(self, wallet):
+        t0 = time.time()
+        last_hashes = 0
+        while self.running:
+            p_sock, host = self.connect_pool()
+            if not p_sock:
+                self.ui_update(speed_text="Нет сети", log_text="Пул BTC недоступен, повтор через 15 сек...")
+                for _ in range(15):
+                    if not self.running:
+                        return
+                    time.sleep(1)
+                continue
+
+            self.pool_sock = p_sock
+            self.ui_update(log_text=f"Подключено к {host} ({MINER_THREADS} потока)...", prog=0.05, prog_col=(0.97, 0.58, 0.10, 0.95))
+            try:
+                p_sock.sendall(b'{"id":1,"method":"mining.subscribe","params":["LOT_Android_P2P/1.3"]}\n')
+                p_sock.sendall(f'{{"id":2,"method":"mining.authorize","params":["{wallet}","x"]}}\n'.encode())
+            except Exception:
+                continue
+
+            buf = ""
+            while self.running:
+                now = time.time()
+                if now - t0 >= 1.5:
+                    with self.hash_lock:
+                        cur_h = self.total_hashes
+                    kh = ((cur_h - last_hashes) / (now - t0)) / 1000.0
+                    last_hashes = cur_h
+                    t0 = now
+                    job = self.current_job
+                    ticket_ready = bool(job and job[1] == self.last_ticket_prevhash)
+                    self.ui_update(
+                        speed_text=f"{kh:.1f} kH/s",
+                        prog=1.0 if ticket_ready else min(0.95, (cur_h % 1_500_000) / 1_500_000.0),
+                        prog_col=(0.25, 0.88, 0.55, 0.95) if ticket_ready else (0.97, 0.58, 0.10, 0.95),
+                    )
+                try:
+                    raw = p_sock.recv(4096).decode("utf-8", errors="ignore")
+                    if not raw:
+                        break
+                    buf += raw
+                except socket.timeout:
+                    continue
+                except Exception:
+                    break
+
+                while "\n" in buf:
+                    line, buf = buf.split("\n", 1)
+                    if not line.strip():
+                        continue
+                    try:
+                        msg = json.loads(line)
+                    except Exception:
+                        continue
+                    if msg.get("id") == 1 and msg.get("result"):
+                        self.en1, self.en2_size = msg["result"][1], msg["result"][2]
+                    elif msg.get("method") == "mining.notify":
+                        self.current_job = msg["params"]
+                        self.job_version += 1
+                        if self.current_job[1] != self.last_ticket_prevhash:
+                            self.ui_update(log_text="Новый блок BTC! Ищем билет LOT...", prog=0.08, prog_col=(0.97, 0.58, 0.10, 0.95))
+            try:
+                p_sock.close()
+            except Exception:
+                pass
+
+    def hash_worker_loop(self, wallet, tid):
+        local_ver = -1
+        prefix = b""
+        btc_target = 0
+        job_id = prevhash = en2 = ntime = ""
+        nonce = tid * 1_000_000_000
+
+        while self.running:
+            job = self.current_job
+            if not job or not self.en1:
+                time.sleep(0.05)
+                continue
+
+            if self.job_version != local_ver:
+                local_ver = self.job_version
+                job_id, prevhash, cb1, cb2, branches, ver, nbits, ntime, _ = job
+                btc_target = nbits_to_target(nbits)
+                en2 = f"{random.randint(0, 0xffffffff):08x}"[:self.en2_size * 2].ljust(self.en2_size * 2, "0")
+                merkle = dsha(bytes.fromhex(cb1 + self.en1 + en2 + cb2))
+                for b in branches:
+                    merkle = dsha(merkle + bytes.fromhex(b))
+                prefix = bytes.fromhex(ver)[::-1] + swap32_hex(prevhash) + merkle + bytes.fromhex(ntime)[::-1] + bytes.fromhex(nbits)[::-1]
+                nonce = tid * 1_000_000_000
+
+            for _ in range(15000):
+                if not self.running or self.job_version != local_ver:
+                    break
+                nonce = (nonce + 1) & 0xffffffff
+                header = prefix + struct.pack("<I", nonce)
+                h = dsha(header)[::-1]
+
+                if h[0] == 0 and h[1] == 0 and h[2] < 16:
+                    if int.from_bytes(h, "big") <= btc_target and self.pool_sock:
+                        try:
+                            n_hex = struct.pack("<I", nonce).hex()
+                            sub = json.dumps({"id": 4, "method": "mining.submit", "params": [wallet, job_id, en2, ntime, n_hex]}) + "\n"
+                            self.pool_sock.sendall(sub.encode())
+                            self.ui_update(log_text="ДЖЕКПОТ! Отправлен блок в сеть Bitcoin!")
+                        except Exception:
+                            pass
+                    if prevhash != self.last_ticket_prevhash:
+                        self.last_ticket_prevhash = prevhash
+                        ok, ans = self.p2p.submit_share(wallet, header.hex(), broadcast=True)
+                        if ok:
+                            self.shares_sent += 1
+                        threading.Thread(target=self.fetch_lot_stats, daemon=True).start()
+                        self.ui_update(
+                            tickets=self.shares_sent,
+                            log_text=f"Билет в P2P-сеть ({ans}).",
+                            prog=1.0, prog_col=(0.25, 0.88, 0.55, 0.95),
+                        )
+
+            with self.hash_lock:
+                self.total_hashes += 15000
+            time.sleep(0.001)
+
+if __name__ == "__main__":
+    LOTMinerApp().run()
