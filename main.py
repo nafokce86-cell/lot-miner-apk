@@ -120,6 +120,7 @@ class BitcoinSolarSystemWidget(Widget):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.active = False
+        self.paused = False
         self.t = 0.0
         self.stars = [
             (random.random(), random.random(), random.uniform(0.8, 1.8), random.uniform(0, math.tau))
@@ -162,6 +163,8 @@ class BitcoinSolarSystemWidget(Widget):
         })
 
     def _step(self, dt):
+        if self.paused:
+            return
         self.t += dt
         w = self.width if self.width > 10 else Window.width
         h = self.height if self.height > 10 else Window.height
@@ -494,6 +497,13 @@ class LOTMinerApp(App):
         btn_add.bind(on_press=_add)
         pop.open()
 
+    def on_pause(self):
+        self.solar_widget.paused = True
+        return True
+
+    def on_resume(self):
+        self.solar_widget.paused = False
+
     def on_stop(self):
         self.running = False
         self.solar_widget.active = False
@@ -618,7 +628,7 @@ class LOTMinerApp(App):
             eng = "C-ядро" if C_MINER else "Python"
             self.ui_update(log_text=f"{host} | {eng} ({self.active_cores} яд.)...", prog=0.05, prog_col=(0.98, 0.60, 0.12, 0.95))
             try:
-                p_sock.sendall(b'{"id":1,"method":"mining.subscribe","params":["LOT_Solar_C/1.5"]}\n')
+                p_sock.sendall(b'{"id":1,"method":"mining.subscribe","params":["LOT_Solar_C/1.6"]}\n')
                 p_sock.sendall(f'{{"id":2,"method":"mining.authorize","params":["{wallet}","x"]}}\n'.encode())
             except Exception:
                 continue
