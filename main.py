@@ -1,3 +1,4 @@
+import ctypes
 import hashlib
 import json
 import math
@@ -28,8 +29,27 @@ from lot_p2p import MobileP2PNode, start_mobile_p2p_server, broadcast_gossip, ge
 Window.clearcolor = (0.038, 0.032, 0.026, 1)
 
 POOLS = [("public-pool.io", 21496), ("solo.ckpool.org", 3333)]
-MINER_THREADS = 3
 dsha = lambda b: hashlib.sha256(hashlib.sha256(b).digest()).digest()
+
+def load_c_miner():
+    try:
+        from jnius import autoclass
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        lib_dir = PythonActivity.mActivity.getApplicationInfo().nativeLibraryDir
+        so_path = os.path.join(lib_dir, "libfast_miner.so")
+        lib = ctypes.CDLL(so_path)
+        lib.mine_batch.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.mine_batch.restype = ctypes.c_uint32
+        return lib
+    except Exception:
+        return None
+
+C_MINER = load_c_miner()
 
 def swap32_hex(h: str) -> bytes:
     b = bytes.fromhex(h)
@@ -170,6 +190,7 @@ class FallingCouponsBg(Widget):
                 bx = -cw * 0.24
                 Line(circle=(bx, 0, r), width=max(0.9, 1.1 * d))
                 PopMatrix()
+
 
 class HangingCoupon(Widget):
     def __init__(self, **kwargs):
@@ -394,6 +415,8 @@ class LOTMinerApp(App):
         self.en2_size = 4
         self.pool_sock = None
         self.last_ticket_prevhash = ""
+        self.core_choices = [1, 4, 8]
+        self.active_cores = 4
         os.makedirs(self.user_data_dir, exist_ok=True)
         self.cfg_file = os.path.join(self.user_data_dir, "lot_cfg.json")
 
@@ -428,12 +451,18 @@ class LOTMinerApp(App):
         screen.add_widget(self.cube_widget)
 
         wallet_card = CardBox(orientation="vertical", bg=(0.085, 0.070, 0.055, 0.93), border=(0.38, 0.26, 0.12, 0.85), glow=(0.95, 0.55, 0.09, 0.05), radius=14, padding=[dp(12), dp(8)], spacing=dp(5), size_hint_y=None, height=dp(78))
-        cap_row = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(20))
-        addr_cap = Label(text="Адрес BTC-кошелька:", font_size="11.5sp", color=(0.86, 0.82, 0.75, 1), halign="left", valign="middle")
+        cap_row = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(20), spacing=dp(4))
+        addr_cap = Label(text="BTC-адрес:", font_size="11sp", color=(0.86, 0.82, 0.75, 1), halign="left", valign="middle")
         addr_cap.bind(size=addr_cap.setter("text_size"))
-        self.node_btn = Button(text="P2P: 1 узл. [+]", font_size="10.5sp", bold=True, color=(0.25, 0.88, 0.55, 1), background_normal="", background_color=(0.07, 0.22, 0.16, 0.9), size_hint_x=None, width=dp(118))
+
+        self.core_btn = Button(text="Ядра: 4", font_size="10sp", bold=True, color=(0.98, 0.72, 0.22, 1), background_normal="", background_color=(0.22, 0.15, 0.06, 0.95), size_hint_x=None, width=dp(66))
+        self.core_btn.bind(on_press=self.cycle_cores)
+
+        self.node_btn = Button(text="P2P: 1 [+]", font_size="10sp", bold=True, color=(0.25, 0.88, 0.55, 1), background_normal="", background_color=(0.07, 0.22, 0.16, 0.95), size_hint_x=None, width=dp(82))
         self.node_btn.bind(on_press=self.open_p2p_popup)
+
         cap_row.add_widget(addr_cap)
+        cap_row.add_widget(self.core_btn)
         cap_row.add_widget(self.node_btn)
         wallet_card.add_widget(cap_row)
 
@@ -453,8 +482,9 @@ class LOTMinerApp(App):
         self.prog_bar = RoundProgress()
         screen.add_widget(self.prog_bar)
 
+        engine_tag = "C-ядро ARM" if C_MINER else "Python"
         log_box = CardBox(bg=(0.045, 0.040, 0.035, 0.90), border=(0.24, 0.18, 0.10, 0.75), glow=(0.95, 0.55, 0.09, 0.035), radius=10, padding=dp(8), size_hint_y=None, height=dp(58))
-        self.log_lbl = Label(text=f"[{time.strftime('%H:%M:%S')}] P2P-узел активен (3 потока). Нажмите Пуск.", font_size="11.5sp", color=(0.86, 0.84, 0.80, 1), halign="left", valign="top")
+        self.log_lbl = Label(text=f"[{time.strftime('%H:%M:%S')}] Движок: {engine_tag} ({self.active_cores} яд.). Нажмите Пуск.", font_size="11.5sp", color=(0.86, 0.84, 0.80, 1), halign="left", valign="top")
         self.log_lbl.bind(size=self.log_lbl.setter("text_size"))
         log_box.add_widget(self.log_lbl)
         screen.add_widget(log_box)
@@ -463,6 +493,12 @@ class LOTMinerApp(App):
         root.add_widget(screen)
         threading.Thread(target=self.sync_loop, daemon=True).start()
         return root
+
+    def cycle_cores(self, _instance):
+        idx = (self.core_choices.index(self.active_cores) + 1) % len(self.core_choices)
+        self.active_cores = self.core_choices[idx]
+        self.core_btn.text = f"Ядра: {self.active_cores}"
+        self.ui_update(log_text=f"Выбрано потоков/ядер: {self.active_cores}")
 
 
     def open_p2p_popup(self, _instance):
@@ -525,7 +561,7 @@ class LOTMinerApp(App):
 
         self.won_lot = val
         self.ui_update(won=val)
-        Clock.schedule_once(lambda _: setattr(self.node_btn, "text", f"P2P: {peers_cnt + 1} узл. [+]"), 0)
+        Clock.schedule_once(lambda _: setattr(self.node_btn, "text", f"P2P: {peers_cnt + 1} [+]"), 0)
 
         if self.running and addr:
             khs_txt = self.speed_pill.text.split()[0] if hasattr(self, "speed_pill") else "0"
@@ -576,16 +612,18 @@ class LOTMinerApp(App):
             self.running = True
             self.cube_widget.active = True
             self.addr_input.disabled = True
+            self.core_btn.disabled = True
             self.pilot_btn.set_active(True)
             set_android_background_mode(True)
             threading.Thread(target=self.fetch_lot_stats, daemon=True).start()
             threading.Thread(target=self.pool_reader_loop, args=(addr,), daemon=True).start()
-            for tid in range(MINER_THREADS):
+            for tid in range(self.active_cores):
                 threading.Thread(target=self.hash_worker_loop, args=(addr, tid), daemon=True).start()
         else:
             self.running = False
             self.cube_widget.active = False
             self.addr_input.disabled = False
+            self.core_btn.disabled = False
             self.pilot_btn.set_active(False)
             set_android_background_mode(False)
             if self.pool_sock:
@@ -621,9 +659,10 @@ class LOTMinerApp(App):
                 continue
 
             self.pool_sock = p_sock
-            self.ui_update(log_text=f"Подключено к {host} ({MINER_THREADS} потока)...", prog=0.05, prog_col=(0.97, 0.58, 0.10, 0.95))
+            eng = "C-ядро" if C_MINER else "Python"
+            self.ui_update(log_text=f"{host} | {eng} ({self.active_cores} яд.)...", prog=0.05, prog_col=(0.97, 0.58, 0.10, 0.95))
             try:
-                p_sock.sendall(b'{"id":1,"method":"mining.subscribe","params":["LOT_Android_P2P/1.3"]}\n')
+                p_sock.sendall(b'{"id":1,"method":"mining.subscribe","params":["LOT_Android_C/1.4"]}\n')
                 p_sock.sendall(f'{{"id":2,"method":"mining.authorize","params":["{wallet}","x"]}}\n'.encode())
             except Exception:
                 continue
@@ -639,9 +678,10 @@ class LOTMinerApp(App):
                     t0 = now
                     job = self.current_job
                     ticket_ready = bool(job and job[1] == self.last_ticket_prevhash)
+                    spd = f"{kh/1000.0:.2f} MH/s" if kh >= 1000.0 else f"{kh:.1f} kH/s"
                     self.ui_update(
-                        speed_text=f"{kh:.1f} kH/s",
-                        prog=1.0 if ticket_ready else min(0.95, (cur_h % 1_500_000) / 1_500_000.0),
+                        speed_text=spd,
+                        prog=1.0 if ticket_ready else min(0.95, (cur_h % 2_000_000) / 2_000_000.0),
                         prog_col=(0.25, 0.88, 0.55, 0.95) if ticket_ready else (0.97, 0.58, 0.10, 0.95),
                     )
                 try:
@@ -679,7 +719,8 @@ class LOTMinerApp(App):
         prefix = b""
         btc_target = 0
         job_id = prevhash = en2 = ntime = ""
-        nonce = tid * 1_000_000_000
+        nonce = tid * 500_000_000
+        found_c = ctypes.c_uint32(0)
 
         while self.running:
             job = self.current_job
@@ -696,19 +737,19 @@ class LOTMinerApp(App):
                 for b in branches:
                     merkle = dsha(merkle + bytes.fromhex(b))
                 prefix = bytes.fromhex(ver)[::-1] + swap32_hex(prevhash) + merkle + bytes.fromhex(ntime)[::-1] + bytes.fromhex(nbits)[::-1]
-                nonce = tid * 1_000_000_000
+                nonce = tid * 500_000_000
 
-            for _ in range(15000):
-                if not self.running or self.job_version != local_ver:
-                    break
-                nonce = (nonce + 1) & 0xffffffff
-                header = prefix + struct.pack("<I", nonce)
-                h = dsha(header)[::-1]
-
-                if h[0] == 0 and h[1] == 0 and h[2] < 16:
+            if C_MINER:
+                batch = 250000
+                found_c.value = 0
+                step = C_MINER.mine_batch(prefix, nonce, batch, ctypes.byref(found_c))
+                if step > 0:
+                    win_nonce = found_c.value
+                    header = prefix + struct.pack("<I", win_nonce)
+                    h = dsha(header)[::-1]
                     if int.from_bytes(h, "big") <= btc_target and self.pool_sock:
                         try:
-                            n_hex = struct.pack("<I", nonce).hex()
+                            n_hex = struct.pack("<I", win_nonce).hex()
                             sub = json.dumps({"id": 4, "method": "mining.submit", "params": [wallet, job_id, en2, ntime, n_hex]}) + "\n"
                             self.pool_sock.sendall(sub.encode())
                             self.ui_update(log_text="ДЖЕКПОТ! Отправлен блок в сеть Bitcoin!")
@@ -720,26 +761,33 @@ class LOTMinerApp(App):
                         if ok:
                             self.shares_sent += 1
                         threading.Thread(target=self.fetch_lot_stats, daemon=True).start()
-                        self.ui_update(
-                            tickets=self.shares_sent,
-                            log_text=f"Билет в P2P-сеть ({ans}).",
-                            prog=1.0, prog_col=(0.25, 0.88, 0.55, 0.95),
-                        )
-
-            with self.hash_lock:
-                self.total_hashes += 15000
-            time.sleep(0.001)
+                        self.ui_update(tickets=self.shares_sent, log_text=f"Билет в P2P-сеть ({ans}).", prog=1.0, prog_col=(0.25, 0.88, 0.55, 0.95))
+                    nonce = (win_nonce + 1) & 0xffffffff
+                    with self.hash_lock:
+                        self.total_hashes += step
+                else:
+                    nonce = (nonce + batch) & 0xffffffff
+                    with self.hash_lock:
+                        self.total_hashes += batch
+                time.sleep(0.001)
+            else:
+                for _ in range(15000):
+                    if not self.running or self.job_version != local_ver:
+                        break
+                    nonce = (nonce + 1) & 0xffffffff
+                    header = prefix + struct.pack("<I", nonce)
+                    h = dsha(header)[::-1]
+                    if h[0] == 0 and h[1] == 0 and h[2] < 16:
+                        if prevhash != self.last_ticket_prevhash:
+                            self.last_ticket_prevhash = prevhash
+                            ok, ans = self.p2p.submit_share(wallet, header.hex(), broadcast=True)
+                            if ok:
+                                self.shares_sent += 1
+                            threading.Thread(target=self.fetch_lot_stats, daemon=True).start()
+                            self.ui_update(tickets=self.shares_sent, log_text=f"Билет в P2P-сеть ({ans}).", prog=1.0, prog_col=(0.25, 0.88, 0.55, 0.95))
+                with self.hash_lock:
+                    self.total_hashes += 15000
+                time.sleep(0.001)
 
 if __name__ == "__main__":
-    try:
-        LOTMinerApp().run()
-    except Exception:
-        import traceback
-        err = traceback.format_exc()
-        from kivy.base import runTouchApp
-        from kivy.uix.scrollview import ScrollView
-        sv = ScrollView()
-        lbl = Label(text=err, size_hint_y=None, font_size="12sp")
-        lbl.bind(texture_size=lbl.setter("size"))
-        sv.add_widget(lbl)
-        runTouchApp(sv)
+    LOTMinerApp().run()
