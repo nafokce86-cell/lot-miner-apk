@@ -19,7 +19,6 @@ MAX_SUPPLY = 21_000_000 * DECIMALS
 UDP_BEACON_PORT = 8546
 PC_SEED_URL = "http://" + "192.168.1.3:8545"
 SEED_PEERS = [PC_SEED_URL]
-POOLS = [("public-pool.io", 21496), ("solo.ckpool.org", 3333)]
 dsha = lambda b: hashlib.sha256(hashlib.sha256(b).digest()).digest()
 
 def get_local_ip():
@@ -32,14 +31,11 @@ def get_local_ip():
     except Exception:
         return "127.0.0.1"
 
-def swap32_hex(h: str) -> bytes:
-    b = bytes.fromhex(h)
-    return b"".join(b[i:i+4][::-1] for i in range(0, len(b), 4))
-
 class MobileP2PNode:
     def __init__(self, data_dir="."):
         self.lock = threading.RLock()
         self.state_file = os.path.join(data_dir, "lot_chain_android.json")
+        self.peers_file = os.path.join(data_dir, "lot_peers_android.json")
         self.unissued_pool = MAX_SUPPLY
         self.total_burned = 0
         self.lot_height = 0
@@ -54,8 +50,69 @@ class MobileP2PNode:
         self.used_headers = set()
         self.peers = set(SEED_PEERS)
         self.active_peers = set()
-        self.default_wallet = ""
+        self.load_peers()
         self.load_state()
+
+    def load_peers(self):
+        with self.lock:
+            if os.path.exists(self.peers_file):
+                try:
+                    with open(self.peers_file, "r", encoding="utf-8") as f:
+                        for p in json.load(f):
+                            if isinstance(p, str) and p.startswith("http"):
+                                self.peers.add(p.strip().rstrip("/"))
+                except Exception:
+                    pass
+
+    def save_peers(self):
+        with self.lock:
+            try:
+                with open(self.peers_file, "w", encoding="utf-8") as f:
+                    json.dump(list(self.peers)[:100], f, ensure_ascii=False)
+            except Exception:
+                pass
+
+    def add_peer(self, url: str) -> bool:
+        url = str(url).strip().rstrip("/")
+        if not url:
+            return False
+        if not url.startswith("http://") and not url.startswith("https://"):
+            url = "http://" + url
+        if ":" not in url.split("//", 1)[1]:
+            url += ":8545"
+        my_url = f"http://{get_local_ip()}:8545"
+        if url == my_url or "127.0.0.1" in url or "localhost" in url:
+            return False
+        with self.lock:
+            if url not in self.peers:
+                self.peers.add(url)
+                self.save_peers()
+                return True
+        return False
+
+    def verify_state_integrity(self, data: dict) -> bool:
+        try:
+            unissued = int(data["unissued_pool"])
+            burned = int(data["total_burned"])
+            if unissued < 0 or burned < 0 or unissued > MAX_SUPPLY:
+                return False
+            accs = data.get("accounts", {})
+            total_acc = 0
+            for addr, info in accs.items():
+                if not (addr.startswith("1") or addr.startswith("3") or addr.startswith("bc1")):
+                    return False
+                bal = int(info.get("balance", "0"))
+                if bal < 0:
+                    return False
+                total_acc += bal
+            if total_acc + unissued != MAX_SUPPLY:
+                return False
+            for addr, sh in data.get("current_pot", {}).items():
+                if addr not in accs or not isinstance(sh, str) or len(sh) != 64:
+                    return False
+            return True
+        except Exception:
+            return False
 
     def export_full_state(self) -> dict:
         with self.lock:
@@ -77,6 +134,8 @@ class MobileP2PNode:
 
     def import_full_state(self, data: dict) -> bool:
         if data.get("consensus_version", 1) != CONSENSUS_VERSION:
+            return False
+        if not self.verify_state_integrity(data):
             return False
         with self.lock:
             remote_h = int(data.get("lot_height", 0))
@@ -113,18 +172,19 @@ class MobileP2PNode:
                 try:
                     with open(self.state_file, "r", encoding="utf-8") as f:
                         data = json.load(f)
-                    self.unissued_pool = int(data["unissued_pool"])
-                    self.total_burned = int(data["total_burned"])
-                    self.lot_height = data["lot_height"]
-                    self.last_btc_height = data["last_btc_height"]
-                    self.last_btc_hash = data["last_btc_hash"]
-                    self.last_lot_hash = data["last_lot_hash"]
-                    self.lottery_started = data["lottery_started"]
-                    self.accounts = data["accounts"]
-                    self.current_pot = data["current_pot"]
-                    self.recent_tickets = data.get("recent_tickets", [])
-                    self.recent_shares = data.get("recent_shares", [])
-                    self.used_headers = set(data.get("used_headers", []))
+                    if self.verify_state_integrity(data):
+                        self.unissued_pool = int(data["unissued_pool"])
+                        self.total_burned = int(data["total_burned"])
+                        self.lot_height = data["lot_height"]
+                        self.last_btc_height = data["last_btc_height"]
+                        self.last_btc_hash = data["last_btc_hash"]
+                        self.last_lot_hash = data["last_lot_hash"]
+                        self.lottery_started = data["lottery_started"]
+                        self.accounts = data["accounts"]
+                        self.current_pot = data["current_pot"]
+                        self.recent_tickets = data.get("recent_tickets", [])
+                        self.recent_shares = data.get("recent_shares", [])
+                        self.used_headers = set(data.get("used_headers", []))
                 except Exception:
                     pass
 
@@ -281,132 +341,6 @@ def broadcast_gossip(p2p_node, payload: dict):
 
     threading.Thread(target=_send, daemon=True).start()
 
-def build_valid_esp_header(job, en1, en2, ntime, nonce_hex):
-    _, prevhash, cb1, cb2, branches, ver, nbits, _, _ = job
-    merkle = dsha(bytes.fromhex(cb1 + en1 + en2 + cb2))
-    for b in branches:
-        merkle = dsha(merkle + bytes.fromhex(b))
-    for pv in (swap32_hex(prevhash), bytes.fromhex(prevhash)[::-1]):
-        base_prefix = bytes.fromhex(ver)[::-1] + pv + merkle
-        for nt in (bytes.fromhex(ntime)[::-1], bytes.fromhex(ntime)):
-            for nc in (bytes.fromhex(nonce_hex)[::-1], bytes.fromhex(nonce_hex)):
-                hdr = base_prefix + nt + bytes.fromhex(nbits)[::-1] + nc
-                if len(hdr) == 80:
-                    h = dsha(hdr)[::-1]
-                    if h[0] == 0 and h[1] == 0 and h[2] < 16:
-                        return hdr.hex()
-    return ""
-
-def start_mobile_esp_bridge(p2p_node, port=3333):
-    try:
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("0.0.0.0", port))
-        srv.listen(10)
-    except Exception:
-        return
-
-    def handle_esp(c_sock):
-        p_sock = None
-        for host, p_port in POOLS:
-            try:
-                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                s.settimeout(8)
-                s.connect((host, p_port))
-                s.settimeout(None)
-                p_sock = s
-                break
-            except Exception:
-                continue
-        if not p_sock:
-            c_sock.close()
-            return
-
-        w_addr = p2p_node.default_wallet
-        session = {"en1": "", "jobs": {}}
-
-        def to_pool():
-            nonlocal w_addr
-            buf = ""
-            try:
-                while True:
-                    data = c_sock.recv(4096)
-                    if not data:
-                        break
-                    buf += data.decode("utf-8", errors="ignore")
-                    while "\n" in buf:
-                        line, buf = buf.split("\n", 1)
-                        if not line.strip():
-                            continue
-                        try:
-                            msg = json.loads(line)
-                            if msg.get("method") == "mining.authorize" and msg.get("params"):
-                                w_addr = msg["params"][0].split(".")[0]
-                                p_sock.sendall((line + "\n").encode("utf-8"))
-                            elif msg.get("method") == "mining.submit" and len(msg.get("params", [])) >= 5:
-                                p = msg["params"]
-                                job = session["jobs"].get(p[1])
-                                if job and session["en1"] and w_addr:
-                                    valid_hex = build_valid_esp_header(job, session["en1"], p[2], p[3], p[4])
-                                    if valid_hex:
-                                        p2p_node.submit_share(w_addr, valid_hex, broadcast=True)
-                                resp_id = msg.get("id", 4)
-                                c_sock.sendall(f'{{"id":{resp_id},"result":true,"error":null}}\n'.encode("utf-8"))
-                            else:
-                                p_sock.sendall((line + "\n").encode("utf-8"))
-                        except Exception:
-                            p_sock.sendall((line + "\n").encode("utf-8"))
-            except Exception:
-                pass
-            finally:
-                try:
-                    c_sock.close()
-                    p_sock.close()
-                except Exception:
-                    pass
-
-        def to_esp():
-            buf = ""
-            try:
-                while True:
-                    data = p_sock.recv(4096)
-                    if not data:
-                        break
-                    buf += data.decode("utf-8", errors="ignore")
-                    while "\n" in buf:
-                        line, buf = buf.split("\n", 1)
-                        if not line.strip():
-                            continue
-                        try:
-                            msg = json.loads(line)
-                            if msg.get("id") == 1 and isinstance(msg.get("result"), list) and len(msg["result"]) >= 2:
-                                session["en1"] = msg["result"][1]
-                            elif msg.get("method") == "mining.notify" and msg.get("params"):
-                                session["jobs"][msg["params"][0]] = msg["params"]
-                            elif msg.get("method") == "mining.set_difficulty":
-                                line = json.dumps({"id": None, "method": "mining.set_difficulty", "params": [0.008]})
-                        except Exception:
-                            pass
-                        c_sock.sendall((line + "\n").encode("utf-8"))
-            except Exception:
-                pass
-            finally:
-                try:
-                    c_sock.close()
-                    p_sock.close()
-                except Exception:
-                    pass
-
-        threading.Thread(target=to_pool, daemon=True).start()
-        threading.Thread(target=to_esp, daemon=True).start()
-
-    while True:
-        try:
-            c_sock, _ = srv.accept()
-            threading.Thread(target=handle_esp, args=(c_sock,), daemon=True).start()
-        except Exception:
-            break
-
 def start_mobile_p2p_server(p2p_node, port=8545):
     class MobileP2PHandler(BaseHTTPRequestHandler):
         def _send_json(self, code, payload):
@@ -419,8 +353,7 @@ def start_mobile_p2p_server(p2p_node, port=8545):
         def do_GET(self):
             c_ip = self.client_address[0]
             if c_ip and c_ip != "127.0.0.1":
-                with p2p_node.lock:
-                    p2p_node.peers.add(f"http://{c_ip}:8545")
+                p2p_node.add_peer(f"http://{c_ip}:8545")
 
             if self.path == "/p2p/state":
                 st = p2p_node.export_full_state()
@@ -444,8 +377,7 @@ def start_mobile_p2p_server(p2p_node, port=8545):
                 if body.get("consensus_version", 1) == CONSENSUS_VERSION:
                     sp = body.get("sender_peer")
                     if sp:
-                        with p2p_node.lock:
-                            p2p_node.peers.add(sp)
+                        p2p_node.add_peer(sp)
                     if body.get("type") == "share":
                         p2p_node.submit_share(body["btc_address"], body["header_hex"], broadcast=False)
                 with p2p_node.lock:
@@ -489,10 +421,7 @@ def start_mobile_p2p_server(p2p_node, port=8545):
                         msg, addr = rx.recvfrom(512)
                         txt = msg.decode("utf-8", errors="ignore").strip()
                         if txt.startswith("LOT_NODE:"):
-                            p_url = f"http://{addr[0]}:{txt.split(':', 1)[1]}"
-                            if p_url != my_url:
-                                with p2p_node.lock:
-                                    p2p_node.peers.add(p_url)
+                            p2p_node.add_peer(f"http://{addr[0]}:{txt.split(':', 1)[1]}")
                     except Exception:
                         break
 
@@ -506,9 +435,7 @@ def start_mobile_p2p_server(p2p_node, port=8545):
                     alive.add(peer)
                     p2p_node.import_full_state(st)
                     for extra in st.get("peers", []):
-                        if extra != my_url:
-                            with p2p_node.lock:
-                                p2p_node.peers.add(extra)
+                        p2p_node.add_peer(extra)
                 except Exception:
                     pass
 
@@ -527,7 +454,6 @@ def start_mobile_p2p_server(p2p_node, port=8545):
 
     def _delayed_start():
         time.sleep(1.5)
-        threading.Thread(target=start_mobile_esp_bridge, args=(p2p_node, 3333), daemon=True).start()
         threading.Thread(target=run_http, daemon=True).start()
         threading.Thread(target=udp_and_sync, daemon=True).start()
 
