@@ -55,7 +55,6 @@ class MobileP2PNode:
         self.used_headers = set()
         self.peers = set(SEED_PEERS)
         self.active_peers = set()
-        self.is_bridge_leader = False
         self.default_wallet = ""
         self.load_state()
 
@@ -309,9 +308,6 @@ def start_mobile_esp_bridge(p2p_node, port=3333):
         return
 
     def handle_esp(c_sock):
-        if not p2p_node.is_bridge_leader:
-            c_sock.close()
-            return
         p_sock = None
         for host, p_port in POOLS:
             try:
@@ -334,7 +330,7 @@ def start_mobile_esp_bridge(p2p_node, port=3333):
             nonlocal w_addr
             buf = ""
             try:
-                while p2p_node.is_bridge_leader:
+                while True:
                     data = c_sock.recv(4096)
                     if not data:
                         break
@@ -373,7 +369,7 @@ def start_mobile_esp_bridge(p2p_node, port=3333):
         def to_esp():
             buf = ""
             try:
-                while p2p_node.is_bridge_leader:
+                while True:
                     data = p_sock.recv(4096)
                     if not data:
                         break
@@ -412,29 +408,6 @@ def start_mobile_esp_bridge(p2p_node, port=3333):
         except Exception:
             break
 
-def start_mdns_responder(p2p_node, hostname="lot-bridge"):
-    def _mdns_loop():
-        try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind(("0.0.0.0", 5353))
-            mreq = struct.pack("4sl", socket.inet_aton("224.0.0.251"), socket.INADDR_ANY)
-            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
-            target_q = b"\x0a" + hostname.encode("ascii") + b"\x05local\x00"
-            while True:
-                data, _ = sock.recvfrom(1024)
-                if p2p_node.is_bridge_leader and target_q in data.lower():
-                    ip_bytes = socket.inet_aton(get_local_ip())
-                    resp = (
-                        b"\x00\x00\x84\x00\x00\x00\x00\x01\x00\x00\x00\x00"
-                        + target_q + b"\x00\x01\x80\x01\x00\x00\x00\x3c\x00\x04" + ip_bytes
-                    )
-                    sock.sendto(resp, ("224.0.0.251", 5353))
-        except Exception:
-            pass
-
-    threading.Thread(target=_mdns_loop, daemon=True).start()
-
 def start_mobile_p2p_server(p2p_node, port=8545):
     class MobileP2PHandler(BaseHTTPRequestHandler):
         def _send_json(self, code, payload):
@@ -445,6 +418,11 @@ def start_mobile_p2p_server(p2p_node, port=8545):
             self.wfile.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
 
         def do_GET(self):
+            c_ip = self.client_address[0]
+            if c_ip and c_ip != "127.0.0.1":
+                with p2p_node.lock:
+                    p2p_node.peers.add(f"http://{c_ip}:8545")
+
             if self.path == "/p2p/state":
                 st = p2p_node.export_full_state()
                 with p2p_node.lock:
@@ -537,12 +515,6 @@ def start_mobile_p2p_server(p2p_node, port=8545):
 
             with p2p_node.lock:
                 p2p_node.active_peers = alive
-                pc_alive = PC_SEED_URL in alive
-                if pc_alive:
-                    p2p_node.is_bridge_leader = False
-                else:
-                    all_ips = [my_ip] + [u.split("://")[1].split(":")[0] for u in alive]
-                    p2p_node.is_bridge_leader = (my_ip == sorted(all_ips)[0])
 
             btc_h, btc_hash = p2p_node.fetch_latest_btc_block()
             with p2p_node.lock:
@@ -552,9 +524,8 @@ def start_mobile_p2p_server(p2p_node, port=8545):
                     p2p_node.last_btc_hash = btc_hash
             if btc_h > last_h and last_h > 0:
                 p2p_node.close_pot(btc_h, btc_hash)
-            time.sleep(12)
+            time.sleep(10)
 
     start_mobile_esp_bridge(p2p_node, port=3333)
-    start_mdns_responder(p2p_node, hostname="lot-bridge")
     threading.Thread(target=run_http, daemon=True).start()
     threading.Thread(target=udp_and_sync, daemon=True).start()
