@@ -4,7 +4,7 @@ package.name = lotminer
 package.domain = org.lotnetwork
 source.dir = .
 source.include_exts = py,png,jpg,kv,atlas,json
-version = 1.1
+version = 1.2
 requirements = python3==3.11.6,hostpython3==3.11.6,kivy==2.3.0,pyjnius
 services = Minerservice:service.py:foreground
 orientation = portrait
