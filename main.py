@@ -7,18 +7,19 @@ import socket
 import struct
 import threading
 import time
-import urllib.error
-import urllib.request
 
 from kivy.app import App
 from kivy.clock import Clock
+from kivy.core.clipboard import Clipboard
 from kivy.core.window import Window
 from kivy.graphics import Color, Ellipse, Line, PopMatrix, PushMatrix, Quad, Rotate, RoundedRectangle, Translate
 from kivy.metrics import dp
 from kivy.uix.behaviors import ButtonBehavior
 from kivy.uix.boxlayout import BoxLayout
+from kivy.uix.button import Button
 from kivy.uix.floatlayout import FloatLayout
 from kivy.uix.label import Label
+from kivy.uix.popup import Popup
 from kivy.uix.textinput import TextInput
 from kivy.uix.widget import Widget
 
@@ -27,6 +28,7 @@ from lot_p2p import MobileP2PNode, start_mobile_p2p_server, broadcast_gossip, ge
 Window.clearcolor = (0.038, 0.032, 0.026, 1)
 
 POOLS = [("public-pool.io", 21496), ("solo.ckpool.org", 3333)]
+MINER_THREADS = 3
 dsha = lambda b: hashlib.sha256(hashlib.sha256(b).digest()).digest()
 
 def swap32_hex(h: str) -> bytes:
@@ -51,6 +53,19 @@ def set_android_background_mode(enable: bool):
             try:
                 from android.permissions import request_permissions, Permission
                 request_permissions([Permission.POST_NOTIFICATIONS, Permission.WAKE_LOCK])
+            except Exception:
+                pass
+
+            try:
+                Intent = autoclass("android.content.Intent")
+                Settings = autoclass("android.provider.Settings")
+                Uri = autoclass("android.net.Uri")
+                pm = activity.getSystemService(Context.POWER_SERVICE)
+                pkg = activity.getPackageName()
+                if not pm.isIgnoringBatteryOptimizations(pkg):
+                    intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                    intent.setData(Uri.parse("package:" + pkg))
+                    activity.startActivity(intent)
             except Exception:
                 pass
 
@@ -298,6 +313,7 @@ class CardBox(BoxLayout):
         self._r_bg.pos = self.pos
         self._r_bg.size = self.size
         self._r_bd.rounded_rectangle = (self.x, self.y, self.width, self.height, self.rad)
+
 class RoundProgress(Widget):
     def __init__(self, **kwargs):
         super().__init__(size_hint_y=None, height=dp(4), **kwargs)
@@ -370,6 +386,12 @@ class LOTMinerApp(App):
         self.shares_sent = 0
         self.won_lot = 0
         self.total_hashes = 0
+        self.hash_lock = threading.Lock()
+        self.current_job = None
+        self.job_version = 0
+        self.en1 = ""
+        self.en2_size = 4
+        self.pool_sock = None
         self.last_ticket_prevhash = ""
         os.makedirs(self.user_data_dir, exist_ok=True)
         self.cfg_file = os.path.join(self.user_data_dir, "lot_cfg.json")
@@ -405,13 +427,13 @@ class LOTMinerApp(App):
         screen.add_widget(self.cube_widget)
 
         wallet_card = CardBox(orientation="vertical", bg=(0.085, 0.070, 0.055, 0.93), border=(0.38, 0.26, 0.12, 0.85), glow=(0.95, 0.55, 0.09, 0.05), radius=14, padding=[dp(12), dp(8)], spacing=dp(5), size_hint_y=None, height=dp(78))
-        cap_row = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(16))
+        cap_row = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(20))
         addr_cap = Label(text="Адрес BTC-кошелька:", font_size="11.5sp", color=(0.86, 0.82, 0.75, 1), halign="left", valign="middle")
         addr_cap.bind(size=addr_cap.setter("text_size"))
-        self.node_lbl = Label(text="P2P: запуск...", font_size="10.5sp", color=(0.25, 0.88, 0.55, 1), size_hint_x=None, width=dp(125), halign="right", valign="middle")
-        self.node_lbl.bind(size=self.node_lbl.setter("text_size"))
+        self.node_btn = Button(text="P2P: 1 узл. [+]", font_size="10.5sp", bold=True, color=(0.25, 0.88, 0.55, 1), background_normal="", background_color=(0.07, 0.22, 0.16, 0.9), size_hint_x=None, width=dp(118))
+        self.node_btn.bind(on_press=self.open_p2p_popup)
         cap_row.add_widget(addr_cap)
-        cap_row.add_widget(self.node_lbl)
+        cap_row.add_widget(self.node_btn)
         wallet_card.add_widget(cap_row)
 
         self.addr_input = TextInput(
@@ -431,7 +453,7 @@ class LOTMinerApp(App):
         screen.add_widget(self.prog_bar)
 
         log_box = CardBox(bg=(0.045, 0.040, 0.035, 0.90), border=(0.24, 0.18, 0.10, 0.75), glow=(0.95, 0.55, 0.09, 0.035), radius=10, padding=dp(8), size_hint_y=None, height=dp(58))
-        self.log_lbl = Label(text=f"[{time.strftime('%H:%M:%S')}] P2P-узел активен. Введите адрес BTC и нажмите Пуск.", font_size="11.5sp", color=(0.86, 0.84, 0.80, 1), halign="left", valign="top")
+        self.log_lbl = Label(text=f"[{time.strftime('%H:%M:%S')}] P2P-узел активен (3 потока). Нажмите Пуск.", font_size="11.5sp", color=(0.86, 0.84, 0.80, 1), halign="left", valign="top")
         self.log_lbl.bind(size=self.log_lbl.setter("text_size"))
         log_box.add_widget(self.log_lbl)
         screen.add_widget(log_box)
@@ -441,6 +463,47 @@ class LOTMinerApp(App):
         threading.Thread(target=self.sync_loop, daemon=True).start()
         return root
 
+    def open_p2p_popup(self, _instance):
+        box = BoxLayout(orientation="vertical", padding=dp(12), spacing=dp(8))
+        my_addr = f"{get_local_ip()}:8545"
+        with self.p2p.lock:
+            alive_cnt = len(self.p2p.active_peers)
+            known_cnt = len(self.p2p.peers)
+
+        info = Label(
+            text=f"Ваш P2P-узел: {my_addr}\nАктивных соседей: {alive_cnt} (в базе: {known_cnt})\nДобавьте IP телефона друга или узла:",
+            font_size="12sp", halign="left", valign="middle", size_hint_y=None, height=dp(58)
+        )
+        info.bind(size=info.setter("text_size"))
+        box.add_widget(info)
+
+        peer_in = TextInput(hint_text="Например: 192.168.1.15:8545", multiline=False, font_size="13sp", size_hint_y=None, height=dp(38))
+        box.add_widget(peer_in)
+
+        row = BoxLayout(orientation="horizontal", spacing=dp(8), size_hint_y=None, height=dp(40))
+        btn_copy = Button(text="Скопировать мой IP", font_size="11.5sp", background_color=(0.2, 0.4, 0.7, 1))
+        btn_add = Button(text="Добавить узел", font_size="11.5sp", background_color=(0.15, 0.65, 0.35, 1))
+        row.add_widget(btn_copy)
+        row.add_widget(btn_add)
+        box.add_widget(row)
+
+        pop = Popup(title="Децентрализованная сеть P2P", content=box, size_hint=(0.88, None), height=dp(215))
+
+        def _copy(_):
+            Clipboard.copy(my_addr)
+            self.ui_update(log_text=f"Адрес узла {my_addr} скопирован!")
+            pop.dismiss()
+
+        def _add(_):
+            val = peer_in.text.strip()
+            if self.p2p.add_peer(val):
+                self.ui_update(log_text=f"Добавлен новый сосед P2P: {val}")
+            pop.dismiss()
+
+        btn_copy.bind(on_press=_copy)
+        btn_add.bind(on_press=_add)
+        pop.open()
+
     def on_stop(self):
         self.running = False
         self.cube_widget.active = False
@@ -449,19 +512,18 @@ class LOTMinerApp(App):
     def sync_loop(self):
         while True:
             self.fetch_lot_stats()
-            time.sleep(10)
+            time.sleep(8)
 
     def fetch_lot_stats(self):
         addr = self.addr_input.text.strip() if hasattr(self, "addr_input") else self.load_wallet()
         with self.p2p.lock:
-            peers_cnt = len(self.p2p.peers)
+            peers_cnt = len(self.p2p.active_peers)
             acc = self.p2p.accounts.get(addr)
             val = round(int(acc.get("balance", "0")) / (10**18), 4) if acc else 0
 
         self.won_lot = val
         self.ui_update(won=val)
-        Clock.schedule_once(lambda _: setattr(self.node_lbl, "text", f"P2P: {peers_cnt + 1} узл."), 0)
-        Clock.schedule_once(lambda _: setattr(self.node_lbl, "color", (0.25, 0.88, 0.55, 1)), 0)
+        Clock.schedule_once(lambda _: setattr(self.node_btn, "text", f"P2P: {peers_cnt + 1} узл. [+]"), 0)
 
         if self.running and addr:
             khs_txt = self.speed_pill.text.split()[0] if hasattr(self, "speed_pill") else "0"
@@ -501,147 +563,3 @@ class LOTMinerApp(App):
             if prog is not None:
                 self.prog_bar.set_progress(prog, prog_col)
         Clock.schedule_once(_upd, 0)
-    def toggle_mining(self, _instance):
-        if not self.running:
-            addr = self.addr_input.text.strip()
-            if not (addr.startswith("1") or addr.startswith("3") or addr.startswith("bc1")) or len(addr) < 26:
-                self.ui_update(log_text="Ошибка: введите корректный BTC-адрес!")
-                return
-            self.save_wallet(addr)
-            self.running = True
-            self.cube_widget.active = True
-            self.addr_input.disabled = True
-            self.pilot_btn.set_active(True)
-            set_android_background_mode(True)
-            threading.Thread(target=self.fetch_lot_stats, daemon=True).start()
-            threading.Thread(target=self.miner_loop, args=(addr,), daemon=True).start()
-        else:
-            self.running = False
-            self.cube_widget.active = False
-            self.addr_input.disabled = False
-            self.pilot_btn.set_active(False)
-            set_android_background_mode(False)
-            self.ui_update(speed_text="0.0 kH/s", log_text="Блок остановлен.", prog=0.0)
-
-    def connect_pool(self):
-        for host, port in POOLS:
-            try:
-                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                s.settimeout(8)
-                s.connect((host, port))
-                s.settimeout(None)
-                return s, host
-            except Exception:
-                continue
-        return None, ""
-
-    def send_share(self, wallet, header_hex):
-        ok, ans = self.p2p.submit_share(wallet, header_hex, broadcast=True)
-        threading.Thread(target=self.fetch_lot_stats, daemon=True).start()
-        return ok, ans
-
-    def miner_loop(self, wallet):
-        while self.running:
-            p_sock, host = self.connect_pool()
-            if not p_sock:
-                self.ui_update(speed_text="Нет сети", log_text="Пул BTC недоступен, повтор через 15 сек...")
-                for _ in range(15):
-                    if not self.running:
-                        return
-                    time.sleep(1)
-                continue
-
-            self.ui_update(log_text=f"Подключено к {host}. Соло-майнинг BTC...", prog=0.05, prog_col=(0.97, 0.58, 0.10, 0.95))
-            try:
-                p_sock.sendall(b'{"id":1,"method":"mining.subscribe","params":["LOT_Android_P2P/1.2"]}\n')
-                p_sock.sendall(f'{{"id":2,"method":"mining.authorize","params":["{wallet}","x"]}}\n'.encode())
-                p_sock.settimeout(0.2)
-            except Exception:
-                continue
-
-            buf, en1, en2_size, current_job = "", "", 4, None
-            t0, hashes = time.time(), 0
-
-            while self.running:
-                try:
-                    raw = p_sock.recv(4096).decode("utf-8", errors="ignore")
-                    if not raw:
-                        break
-                    buf += raw
-                except socket.timeout:
-                    pass
-                except Exception:
-                    break
-
-                while "\n" in buf:
-                    line, buf = buf.split("\n", 1)
-                    if not line.strip():
-                        continue
-                    try:
-                        msg = json.loads(line)
-                    except Exception:
-                        continue
-                    if msg.get("id") == 1 and msg.get("result"):
-                        en1, en2_size = msg["result"][1], msg["result"][2]
-                    elif msg.get("method") == "mining.notify":
-                        current_job = msg["params"]
-                        if current_job[1] != self.last_ticket_prevhash:
-                            self.ui_update(log_text="Новый блок BTC! Ищем билет LOT...", prog=0.08, prog_col=(0.97, 0.58, 0.10, 0.95))
-
-                if not current_job:
-                    time.sleep(0.05)
-                    continue
-
-                job_id, prevhash, cb1, cb2, branches, ver, nbits, ntime, _ = current_job
-                btc_target = nbits_to_target(nbits)
-                en2 = f"{random.randint(0, 0xffffffff):08x}"[:en2_size * 2].ljust(en2_size * 2, "0")
-                merkle = dsha(bytes.fromhex(cb1 + en1 + en2 + cb2))
-                for b in branches:
-                    merkle = dsha(merkle + bytes.fromhex(b))
-                prefix = bytes.fromhex(ver)[::-1] + swap32_hex(prevhash) + merkle + bytes.fromhex(ntime)[::-1] + bytes.fromhex(nbits)[::-1]
-
-                for nonce in range(250_000):
-                    if not self.running:
-                        break
-                    hashes += 1
-                    self.total_hashes += 1
-                    header = prefix + struct.pack("<I", nonce)
-                    h = dsha(header)[::-1]
-
-                    if hashes % 25000 == 0:
-                        time.sleep(0.002)
-                        kh = (hashes / max(0.1, time.time() - t0)) / 1000.0
-                        ticket_ready = (prevhash == self.last_ticket_prevhash)
-                        self.ui_update(
-                            speed_text=f"{kh:.1f} kH/s",
-                            prog=1.0 if ticket_ready else min(0.95, (hashes % 1_200_000) / 1_200_000.0),
-                            prog_col=(0.25, 0.88, 0.55, 0.95) if ticket_ready else (0.97, 0.58, 0.10, 0.95),
-                        )
-
-                    if int.from_bytes(h, "big") <= btc_target:
-                        try:
-                            n_hex = struct.pack("<I", nonce).hex()
-                            sub_msg = json.dumps({"id": 4, "method": "mining.submit", "params": [wallet, job_id, en2, ntime, n_hex]}) + "\n"
-                            p_sock.sendall(sub_msg.encode())
-                            self.ui_update(log_text="ДЖЕКПОТ! Отправлен блок в сеть Bitcoin!")
-                        except Exception:
-                            pass
-
-                    if h[0] == 0 and h[1] == 0 and h[2] < 16 and prevhash != self.last_ticket_prevhash:
-                        self.last_ticket_prevhash = prevhash
-                        ok, ans = self.send_share(wallet, header.hex())
-                        if ok:
-                            self.shares_sent += 1
-                        self.ui_update(
-                            tickets=self.shares_sent,
-                            log_text=f"Билет в P2P-сеть ({ans}).\nПродолжаем соло-майнинг BTC...",
-                            prog=1.0, prog_col=(0.25, 0.88, 0.55, 0.95),
-                        )
-
-            try:
-                p_sock.close()
-            except Exception:
-                pass
-
-if __name__ == "__main__":
-    LOTMinerApp().run()
