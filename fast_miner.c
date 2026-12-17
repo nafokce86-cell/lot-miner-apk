@@ -1,5 +1,12 @@
-#include <stdint.h>
-#include <string.h>
+typedef unsigned char uint8_t;
+typedef unsigned int uint32_t;
+
+static void my_memcpy(void *dst, const void *src, uint32_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    for (uint32_t i = 0; i < n; i++) d[i] = s[i];
+}
+#define memcpy my_memcpy
 
 static const uint32_t K[64] = {
     0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
