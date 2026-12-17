@@ -2,11 +2,11 @@ import hashlib
 import json
 import os
 import socket
+import struct
 import threading
 import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs
 
 CONSENSUS_VERSION = 1
 TEST_MODE = True
@@ -18,7 +18,10 @@ TOP_WINNER_COOLDOWN_BLOCKS = 4
 DECIMALS = 10**18
 MAX_SUPPLY = 21_000_000 * DECIMALS
 UDP_BEACON_PORT = 8546
-SEED_PEERS = ["http://" + "192.168.1.3:8545"]
+PC_SEED_URL = "http://" + "192.168.1.3:8545"
+SEED_PEERS = [PC_SEED_URL]
+POOLS = [("public-pool.io", 21496), ("solo.ckpool.org", 3333)]
+dsha = lambda b: hashlib.sha256(hashlib.sha256(b).digest()).digest()
 
 def get_local_ip():
     try:
@@ -29,6 +32,10 @@ def get_local_ip():
         return ip
     except Exception:
         return "127.0.0.1"
+
+def swap32_hex(h: str) -> bytes:
+    b = bytes.fromhex(h)
+    return b"".join(b[i:i+4][::-1] for i in range(0, len(b), 4))
 
 class MobileP2PNode:
     def __init__(self, data_dir="."):
@@ -47,6 +54,9 @@ class MobileP2PNode:
         self.recent_shares = []
         self.used_headers = set()
         self.peers = set(SEED_PEERS)
+        self.active_peers = set()
+        self.is_bridge_leader = False
+        self.default_wallet = ""
         self.load_state()
 
     def export_full_state(self) -> dict:
@@ -98,6 +108,7 @@ class MobileP2PNode:
                 os.replace(tmp, self.state_file)
             except Exception:
                 pass
+
     def load_state(self):
         with self.lock:
             if os.path.exists(self.state_file):
@@ -253,6 +264,7 @@ class MobileP2PNode:
             self.last_lot_hash = hashlib.sha256(f"{self.last_lot_hash}:{btc_hash}:{merkle}".encode()).hexdigest()
             self.current_pot.clear()
             self.save_state()
+
 def broadcast_gossip(p2p_node, payload: dict):
     my_url = f"http://{get_local_ip()}:8545"
     payload["sender_peer"] = my_url
@@ -270,6 +282,158 @@ def broadcast_gossip(p2p_node, payload: dict):
                 pass
 
     threading.Thread(target=_send, daemon=True).start()
+
+def build_valid_esp_header(job, en1, en2, ntime, nonce_hex):
+    _, prevhash, cb1, cb2, branches, ver, nbits, _, _ = job
+    merkle = dsha(bytes.fromhex(cb1 + en1 + en2 + cb2))
+    for b in branches:
+        merkle = dsha(merkle + bytes.fromhex(b))
+    for pv in (swap32_hex(prevhash), bytes.fromhex(prevhash)[::-1]):
+        base_prefix = bytes.fromhex(ver)[::-1] + pv + merkle
+        for nt in (bytes.fromhex(ntime)[::-1], bytes.fromhex(ntime)):
+            for nc in (bytes.fromhex(nonce_hex)[::-1], bytes.fromhex(nonce_hex)):
+                hdr = base_prefix + nt + bytes.fromhex(nbits)[::-1] + nc
+                if len(hdr) == 80:
+                    h = dsha(hdr)[::-1]
+                    if h[0] == 0 and h[1] == 0 and h[2] < 16:
+                        return hdr.hex()
+    return ""
+
+def start_mobile_esp_bridge(p2p_node, port=3333):
+    try:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("0.0.0.0", port))
+        srv.listen(10)
+    except Exception:
+        return
+
+    def handle_esp(c_sock):
+        if not p2p_node.is_bridge_leader:
+            c_sock.close()
+            return
+        p_sock = None
+        for host, p_port in POOLS:
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.settimeout(8)
+                s.connect((host, p_port))
+                s.settimeout(None)
+                p_sock = s
+                break
+            except Exception:
+                continue
+        if not p_sock:
+            c_sock.close()
+            return
+
+        w_addr = p2p_node.default_wallet
+        session = {"en1": "", "jobs": {}}
+
+        def to_pool():
+            nonlocal w_addr
+            buf = ""
+            try:
+                while p2p_node.is_bridge_leader:
+                    data = c_sock.recv(4096)
+                    if not data:
+                        break
+                    buf += data.decode("utf-8", errors="ignore")
+                    while "\n" in buf:
+                        line, buf = buf.split("\n", 1)
+                        if not line.strip():
+                            continue
+                        try:
+                            msg = json.loads(line)
+                            if msg.get("method") == "mining.authorize" and msg.get("params"):
+                                w_addr = msg["params"][0].split(".")[0]
+                                p_sock.sendall((line + "\n").encode("utf-8"))
+                            elif msg.get("method") == "mining.submit" and len(msg.get("params", [])) >= 5:
+                                p = msg["params"]
+                                job = session["jobs"].get(p[1])
+                                if job and session["en1"] and w_addr:
+                                    valid_hex = build_valid_esp_header(job, session["en1"], p[2], p[3], p[4])
+                                    if valid_hex:
+                                        p2p_node.submit_share(w_addr, valid_hex, broadcast=True)
+                                resp_id = msg.get("id", 4)
+                                c_sock.sendall(f'{{"id":{resp_id},"result":true,"error":null}}\n'.encode("utf-8"))
+                            else:
+                                p_sock.sendall((line + "\n").encode("utf-8"))
+                        except Exception:
+                            p_sock.sendall((line + "\n").encode("utf-8"))
+            except Exception:
+                pass
+            finally:
+                try:
+                    c_sock.close()
+                    p_sock.close()
+                except Exception:
+                    pass
+
+        def to_esp():
+            buf = ""
+            try:
+                while p2p_node.is_bridge_leader:
+                    data = p_sock.recv(4096)
+                    if not data:
+                        break
+                    buf += data.decode("utf-8", errors="ignore")
+                    while "\n" in buf:
+                        line, buf = buf.split("\n", 1)
+                        if not line.strip():
+                            continue
+                        try:
+                            msg = json.loads(line)
+                            if msg.get("id") == 1 and isinstance(msg.get("result"), list) and len(msg["result"]) >= 2:
+                                session["en1"] = msg["result"][1]
+                            elif msg.get("method") == "mining.notify" and msg.get("params"):
+                                session["jobs"][msg["params"][0]] = msg["params"]
+                            elif msg.get("method") == "mining.set_difficulty":
+                                line = json.dumps({"id": None, "method": "mining.set_difficulty", "params": [0.008]})
+                        except Exception:
+                            pass
+                        c_sock.sendall((line + "\n").encode("utf-8"))
+            except Exception:
+                pass
+            finally:
+                try:
+                    c_sock.close()
+                    p_sock.close()
+                except Exception:
+                    pass
+
+        threading.Thread(target=to_pool, daemon=True).start()
+        threading.Thread(target=to_esp, daemon=True).start()
+
+    while True:
+        try:
+            c_sock, _ = srv.accept()
+            threading.Thread(target=handle_esp, args=(c_sock,), daemon=True).start()
+        except Exception:
+            break
+
+def start_mdns_responder(p2p_node, hostname="lot-bridge"):
+    def _mdns_loop():
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("0.0.0.0", 5353))
+            mreq = struct.pack("4sl", socket.inet_aton("224.0.0.251"), socket.INADDR_ANY)
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+            target_q = b"\x0a" + hostname.encode("ascii") + b"\x05local\x00"
+            while True:
+                data, _ = sock.recvfrom(1024)
+                if p2p_node.is_bridge_leader and target_q in data.lower():
+                    ip_bytes = socket.inet_aton(get_local_ip())
+                    resp = (
+                        b"\x00\x00\x84\x00\x00\x00\x00\x01\x00\x00\x00\x00"
+                        + target_q + b"\x00\x01\x80\x01\x00\x00\x00\x3c\x00\x04" + ip_bytes
+                    )
+                    sock.sendto(resp, ("224.0.0.251", 5353))
+        except Exception:
+            pass
+
+    threading.Thread(target=_mdns_loop, daemon=True).start()
 
 def start_mobile_p2p_server(p2p_node, port=8545):
     class MobileP2PHandler(BaseHTTPRequestHandler):
@@ -289,9 +453,8 @@ def start_mobile_p2p_server(p2p_node, port=8545):
             elif self.path.startswith("/api/state"):
                 with p2p_node.lock:
                     self._send_json(200, {
-                        "lot_height": p2p_node.lot_height,
-                        "btc_height": p2p_node.last_btc_height,
-                        "peers_count": len(p2p_node.peers),
+                        "lot_height": p2p_node.lot_height, "btc_height": p2p_node.last_btc_height,
+                        "peers_count": len(p2p_node.active_peers),
                         "accounts": {k: {"balance": str(v["balance"])} for k, v in p2p_node.accounts.items()}
                     })
             else:
@@ -321,8 +484,7 @@ def start_mobile_p2p_server(p2p_node, port=8545):
 
     def run_http():
         try:
-            srv = ThreadingHTTPServer(("0.0.0.0", port), MobileP2PHandler)
-            srv.serve_forever()
+            ThreadingHTTPServer(("0.0.0.0", port), MobileP2PHandler).serve_forever()
         except Exception:
             pass
 
@@ -334,17 +496,16 @@ def start_mobile_p2p_server(p2p_node, port=8545):
             rx.settimeout(1.0)
         except Exception:
             rx = None
-
         tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         tx.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
 
         while True:
-            my_url = f"http://{get_local_ip()}:{port}"
+            my_ip = get_local_ip()
+            my_url = f"http://{my_ip}:{port}"
             try:
                 tx.sendto(f"LOT_NODE:{port}".encode("utf-8"), ("255.255.255.255", UDP_BEACON_PORT))
             except Exception:
                 pass
-
             if rx:
                 for _ in range(5):
                     try:
@@ -358,12 +519,14 @@ def start_mobile_p2p_server(p2p_node, port=8545):
                     except Exception:
                         break
 
+            alive = set()
             with p2p_node.lock:
                 targets = [p for p in p2p_node.peers if p != my_url]
             for peer in targets:
                 try:
-                    raw = urllib.request.urlopen(peer + "/p2p/state", timeout=3).read().decode("utf-8")
+                    raw = urllib.request.urlopen(peer + "/p2p/state", timeout=2.5).read().decode("utf-8")
                     st = json.loads(raw)
+                    alive.add(peer)
                     p2p_node.import_full_state(st)
                     for extra in st.get("peers", []):
                         if extra != my_url:
@@ -371,6 +534,15 @@ def start_mobile_p2p_server(p2p_node, port=8545):
                                 p2p_node.peers.add(extra)
                 except Exception:
                     pass
+
+            with p2p_node.lock:
+                p2p_node.active_peers = alive
+                pc_alive = PC_SEED_URL in alive
+                if pc_alive:
+                    p2p_node.is_bridge_leader = False
+                else:
+                    all_ips = [my_ip] + [u.split("://")[1].split(":")[0] for u in alive]
+                    p2p_node.is_bridge_leader = (my_ip == sorted(all_ips)[0])
 
             btc_h, btc_hash = p2p_node.fetch_latest_btc_block()
             with p2p_node.lock:
@@ -380,8 +552,9 @@ def start_mobile_p2p_server(p2p_node, port=8545):
                     p2p_node.last_btc_hash = btc_hash
             if btc_h > last_h and last_h > 0:
                 p2p_node.close_pot(btc_h, btc_hash)
-
             time.sleep(12)
 
+    start_mobile_esp_bridge(p2p_node, port=3333)
+    start_mdns_responder(p2p_node, hostname="lot-bridge")
     threading.Thread(target=run_http, daemon=True).start()
     threading.Thread(target=udp_and_sync, daemon=True).start()
