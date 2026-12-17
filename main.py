@@ -731,4 +731,15 @@ class LOTMinerApp(App):
             time.sleep(0.001)
 
 if __name__ == "__main__":
-    LOTMinerApp().run()
+    try:
+        LOTMinerApp().run()
+    except Exception:
+        import traceback
+        err = traceback.format_exc()
+        from kivy.base import runTouchApp
+        from kivy.uix.scrollview import ScrollView
+        sv = ScrollView()
+        lbl = Label(text=err, size_hint_y=None, font_size="12sp")
+        lbl.bind(texture_size=lbl.setter("size"))
+        sv.add_widget(lbl)
+        runTouchApp(sv)
