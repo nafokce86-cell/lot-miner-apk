@@ -92,8 +92,8 @@ uint32_t mine_batch(const uint8_t header76[76], uint32_t start_nonce, uint32_t c
         };
         sha256_transform(st2, blk2);
 
-        uint32_t last_word = bswap32(st2[7]);
-        if ((last_word & 0x0000ffffu) == 0 && ((last_word >> 16) & 0xffu) < 16u) {
+        uint32_t w7 = bswap32(st2[7]);
+        if ((w7 & 0xffff0000u) == 0 && ((w7 >> 8) & 0xffu) < 16u) {
             *found_nonce = nonce;
             return i + 1;
         }
