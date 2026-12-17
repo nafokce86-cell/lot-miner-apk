@@ -2,7 +2,6 @@ import hashlib
 import json
 import os
 import socket
-import struct
 import threading
 import time
 import urllib.request
@@ -526,6 +525,10 @@ def start_mobile_p2p_server(p2p_node, port=8545):
                 p2p_node.close_pot(btc_h, btc_hash)
             time.sleep(10)
 
-    start_mobile_esp_bridge(p2p_node, port=3333)
-    threading.Thread(target=run_http, daemon=True).start()
-    threading.Thread(target=udp_and_sync, daemon=True).start()
+    def _delayed_start():
+        time.sleep(1.5)
+        threading.Thread(target=start_mobile_esp_bridge, args=(p2p_node, 3333), daemon=True).start()
+        threading.Thread(target=run_http, daemon=True).start()
+        threading.Thread(target=udp_and_sync, daemon=True).start()
+
+    threading.Thread(target=_delayed_start, daemon=True).start()
