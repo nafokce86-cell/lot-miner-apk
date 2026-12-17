@@ -26,7 +26,8 @@ from kivy.uix.widget import Widget
 
 from lot_p2p import MobileP2PNode, start_mobile_p2p_server, broadcast_gossip, get_local_ip
 
-Window.clearcolor = (0.025, 0.022, 0.032, 1)
+Window.clearcolor = (0.025, 0.020, 0.018, 1)
+Window.softinput_mode = "below_target"
 
 POOLS = [("public-pool.io", 21496), ("solo.ckpool.org", 3333)]
 dsha = lambda b: hashlib.sha256(hashlib.sha256(b).digest()).digest()
@@ -116,50 +117,56 @@ def set_android_background_mode(enable: bool):
     except Exception:
         pass
 
-class BitcoinSolarSystemWidget(Widget):
+def draw_btc_emblem(cx, cy, radius, lw=2.2):
+    Line(circle=(cx, cy, radius), width=lw)
+    x_stem = cx - radius * 0.14
+    y_top = cy + radius * 0.44
+    y_bot = cy - radius * 0.44
+    tick = radius * 0.20
+    dx = radius * 0.14
+    Line(points=[x_stem - dx, y_top + tick, x_stem - dx, y_top], width=lw)
+    Line(points=[x_stem + dx, y_top + tick, x_stem + dx, y_top], width=lw)
+    Line(points=[x_stem - dx, y_bot, x_stem - dx, y_bot - tick], width=lw)
+    Line(points=[x_stem + dx, y_bot, x_stem + dx, y_bot - tick], width=lw)
+    Line(points=[x_stem - radius * 0.24, y_top, x_stem + radius * 0.22, y_top], width=lw)
+    Line(points=[x_stem - radius * 0.24, y_bot, x_stem + radius * 0.25, y_bot], width=lw)
+    Line(points=[x_stem - radius * 0.16, y_top, x_stem - radius * 0.16, y_bot], width=lw)
+    Line(points=[x_stem - radius * 0.16, cy + radius * 0.02, x_stem + radius * 0.20, cy + radius * 0.02], width=lw * 0.9)
+    Line(ellipse=(x_stem + radius * 0.02, cy + radius * 0.02, radius * 0.34, radius * 0.42, -90, 90), width=lw)
+    Line(ellipse=(x_stem + radius * 0.02, y_bot, radius * 0.38, radius * 0.46, -90, 90), width=lw)
+
+class RealisticBitcoinSunWidget(Widget):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.active = False
         self.paused = False
         self.t = 0.0
-        self.stars = [
-            (random.random(), random.random(), random.uniform(0.8, 1.8), random.uniform(0, math.tau))
-            for _ in range(36)
-        ]
-        self.planets = [
-            {"rx": 0.24, "ry": 0.14, "speed": 0.55, "phase": 0.2, "r": 5.5, "col": (0.28, 0.85, 0.72)},
-            {"rx": 0.31, "ry": 0.18, "speed": -0.40, "phase": 1.8, "r": 7.0, "col": (0.98, 0.65, 0.20)},
-            {"rx": 0.38, "ry": 0.22, "speed": 0.32, "phase": 3.5, "r": 6.2, "col": (0.55, 0.68, 1.00)},
-            {"rx": 0.44, "ry": 0.26, "speed": -0.25, "phase": 4.9, "r": 8.0, "col": (0.95, 0.42, 0.38)},
-            {"rx": 0.48, "ry": 0.30, "speed": 0.20, "phase": 5.7, "r": 5.0, "col": (0.85, 0.58, 0.98)},
+        self.flares = [
+            {"ang": i * (math.tau / 14.0), "spd": random.uniform(0.8, 1.6), "ph": random.uniform(0, math.tau), "sz": random.uniform(0.8, 1.35)}
+            for i in range(14)
         ]
         self.coupons = []
         self.spawn_timer = 0.0
-        self.lbl_btc = Label(
-            text="₿", bold=True, font_size="34sp", color=(1.0, 0.97, 0.88, 1.0)
-        )
-        self.lbl_sub = Label(
-            text="BITCOIN SUN", bold=True, font_size="8.5sp", color=(1.0, 0.92, 0.74, 0.92)
-        )
-        self.add_widget(self.lbl_btc)
-        self.add_widget(self.lbl_sub)
         Clock.schedule_interval(self._step, 1.0 / 30.0)
 
-    def _planet_pos(self, p, cx, cy, base_dim):
-        ang = p["phase"] + self.t * p["speed"] * (1.35 if self.active else 0.75)
-        px = cx + math.cos(ang) * (base_dim * p["rx"])
-        py = cy + math.sin(ang) * (base_dim * p["ry"])
-        return px, py
-
-    def _spawn_coupon(self, cx, cy, base_dim):
-        p = random.choice(self.planets)
-        sx, sy = self._planet_pos(p, cx, cy, base_dim)
+    def _spawn_coupon(self, cx, cy, w, h):
+        side = random.randint(0, 3)
+        if side == 0:
+            sx, sy = random.uniform(0, w), h + dp(24)
+        elif side == 1:
+            sx, sy = random.uniform(0, w), -dp(24)
+        elif side == 2:
+            sx, sy = -dp(30), random.uniform(h * 0.15, h * 0.85)
+        else:
+            sx, sy = w + dp(30), random.uniform(h * 0.15, h * 0.85)
+        lbl = Label(text="LOT", bold=True, font_size="10sp", color=(1, 1, 1, 1))
+        self.add_widget(lbl)
         self.coupons.append({
-            "sx": sx, "sy": sy,
-            "prog": 0.0,
-            "speed": random.uniform(0.45, 0.75) if self.active else random.uniform(0.28, 0.45),
-            "arc": random.uniform(-dp(28), dp(28)),
-            "tilt0": random.uniform(-25, 25),
+            "sx": sx, "sy": sy, "prog": 0.0,
+            "speed": random.uniform(0.32, 0.55) if self.active else random.uniform(0.20, 0.34),
+            "arc": random.uniform(-dp(24), dp(24)),
+            "tilt": random.uniform(-18, 18),
+            "lbl": lbl,
         })
 
     def _step(self, dt):
@@ -168,84 +175,86 @@ class BitcoinSolarSystemWidget(Widget):
         self.t += dt
         w = self.width if self.width > 10 else Window.width
         h = self.height if self.height > 10 else Window.height
-        cx, cy = self.center_x, self.center_y + dp(6)
-        base_dim = min(w, h * 1.15)
-        pulse = 0.5 + 0.5 * math.sin(self.t * (3.2 if self.active else 1.5))
+        cx, cy = self.center_x, self.center_y - dp(12)
+        pulse = 0.5 + 0.5 * math.sin(self.t * (2.6 if self.active else 1.3))
 
         self.spawn_timer += dt
-        interval = 0.42 if self.active else 1.15
-        if self.spawn_timer >= interval and len(self.coupons) < 14:
+        interval = 0.55 if self.active else 1.25
+        if self.spawn_timer >= interval and len(self.coupons) < 10:
             self.spawn_timer = 0.0
-            self._spawn_coupon(cx, cy, base_dim)
+            self._spawn_coupon(cx, cy, w, h)
 
         self.canvas.before.clear()
         with self.canvas.before:
-            for sx, sy, sr, sph in self.stars:
-                tw = 0.25 + 0.55 * (0.5 + 0.5 * math.sin(self.t * 1.8 + sph))
-                Color(0.95, 0.92, 1.0, tw * 0.45)
-                Ellipse(pos=(self.x + sx * w, self.y + sy * h), size=(dp(sr), dp(sr)))
+            sun_r = dp(46) + dp(2.0) * pulse
+            boost = 1.22 if self.active else 0.88
 
-            for p in self.planets:
-                rx = base_dim * p["rx"]
-                ry = base_dim * p["ry"]
-                Color(0.97, 0.58, 0.12, 0.14 if self.active else 0.08)
-                Line(ellipse=(cx - rx, cy - ry, rx * 2, ry * 2), width=1.0)
+            for step_i in range(9, 0, -1):
+                k = 1.0 + step_i * 0.24
+                a = (0.014 * (10 - step_i)) * boost
+                Color(0.98, 0.46 + step_i * 0.015, 0.05, a)
+                Ellipse(pos=(cx - sun_r * k, cy - sun_r * k), size=(sun_r * 2 * k, sun_r * 2 * k))
 
-            sun_r = dp(38) + dp(2.2) * pulse
-            corona_boost = 1.25 if self.active else 0.85
-            Color(0.98, 0.48, 0.06, 0.06 * corona_boost)
-            Ellipse(pos=(cx - sun_r * 2.35, cy - sun_r * 2.35), size=(sun_r * 4.7, sun_r * 4.7))
-            Color(0.98, 0.54, 0.08, 0.12 * corona_boost)
-            Ellipse(pos=(cx - sun_r * 1.75, cy - sun_r * 1.75), size=(sun_r * 3.5, sun_r * 3.5))
-            Color(0.99, 0.60, 0.10, 0.24 * corona_boost)
-            Ellipse(pos=(cx - sun_r * 1.32, cy - sun_r * 1.32), size=(sun_r * 2.64, sun_r * 2.64))
+            for fl in self.flares:
+                ang = fl["ang"] + math.sin(self.t * 0.35 + fl["ph"]) * 0.14
+                wave = 0.5 + 0.5 * math.sin(self.t * fl["spd"] + fl["ph"])
+                dist = sun_r * (0.94 + 0.22 * wave * fl["sz"] * (1.25 if self.active else 0.85))
+                fr = sun_r * (0.28 + 0.14 * wave)
+                fx = cx + math.cos(ang) * dist
+                fy = cy + math.sin(ang) * dist
+                Color(0.99, 0.52, 0.06, (0.16 + 0.14 * wave) * boost)
+                Ellipse(pos=(fx - fr, fy - fr), size=(fr * 2, fr * 2))
 
-            Color(0.96, 0.52, 0.06, 1.0)
+            Color(0.96, 0.48, 0.05, 1.0)
             Ellipse(pos=(cx - sun_r, cy - sun_r), size=(sun_r * 2, sun_r * 2))
-            Color(1.0, 0.72, 0.16, 0.92)
-            Ellipse(pos=(cx - sun_r * 0.84, cy - sun_r * 0.84), size=(sun_r * 1.68, sun_r * 1.68))
-            Color(1.0, 0.90, 0.60, 0.70)
-            Line(circle=(cx, cy, sun_r * 1.04), width=1.3)
+            Color(0.99, 0.64, 0.10, 0.92)
+            Ellipse(pos=(cx - sun_r * 0.88, cy - sun_r * 0.88), size=(sun_r * 1.76, sun_r * 1.76))
+            Color(1.0, 0.78, 0.22, 0.65)
+            Ellipse(pos=(cx - sun_r * 0.72, cy - sun_r * 0.72), size=(sun_r * 1.44, sun_r * 1.44))
 
-            for p in self.planets:
-                px, py = self._planet_pos(p, cx, cy, base_dim)
-                pr = dp(p["r"])
-                c = p["col"]
-                Color(c[0], c[1], c[2], 0.25)
-                Ellipse(pos=(px - pr * 1.7, py - pr * 1.7), size=(pr * 3.4, pr * 3.4))
-                Color(c[0], c[1], c[2], 0.95)
-                Ellipse(pos=(px - pr, py - pr), size=(pr * 2, pr * 2))
+            Color(1.0, 0.97, 0.88, 0.96)
+            draw_btc_emblem(cx, cy, sun_r * 0.52, lw=2.8)
 
-            alive_coupons = []
+            alive = []
             for cp in self.coupons:
                 cp["prog"] += cp["speed"] * dt
-                t_p = cp["prog"]
-                if t_p >= 1.0:
+                tp = cp["prog"]
+                if tp >= 1.0:
+                    self.remove_widget(cp["lbl"])
                     continue
-                alive_coupons.append(cp)
-                mx = cp["sx"] * (1.0 - t_p) + cx * t_p
-                my = cp["sy"] * (1.0 - t_p) + cy * t_p + math.sin(t_p * math.pi) * cp["arc"]
-                sc = 1.0 - 0.52 * t_p
-                cw, ch = dp(24) * sc, dp(11) * sc
-                alpha = min(1.0, t_p * 4.0) * (1.0 - max(0.0, (t_p - 0.78) / 0.22))
+                alive.append(cp)
+                mx = cp["sx"] * (1.0 - tp) + cx * tp
+                my = cp["sy"] * (1.0 - tp) + cy * tp + math.sin(tp * math.pi) * cp["arc"]
+                sc = 1.0 - 0.58 * tp
+                cw, ch = dp(64) * sc, dp(28) * sc
+                alpha = min(1.0, tp * 4.5) * (1.0 - max(0.0, (tp - 0.80) / 0.20))
+
                 PushMatrix()
                 Translate(mx, my, 0)
-                Rotate(angle=cp["tilt0"] + t_p * 110.0, axis=(0, 0, 1))
-                Color(1.0, 0.75, 0.18, alpha * 0.35)
-                RoundedRectangle(pos=(-cw * 0.62, -ch * 0.65), size=(cw * 1.24, ch * 1.30), radius=[dp(4) * sc])
-                Color(0.98, 0.62, 0.10, alpha)
-                RoundedRectangle(pos=(-cw * 0.5, -ch * 0.5), size=(cw, ch), radius=[dp(3) * sc])
-                Color(1.0, 0.95, 0.75, alpha)
-                Line(circle=(-cw * 0.22, 0, ch * 0.25), width=0.9)
+                Rotate(angle=cp["tilt"] * (1.0 - tp), axis=(0, 0, 1))
+                Color(0.98, 0.56, 0.08, alpha * 0.30)
+                RoundedRectangle(pos=(-cw * 0.56, -ch * 0.60), size=(cw * 1.12, ch * 1.20), radius=[dp(7) * sc])
+                Color(0.94, 0.50, 0.06, alpha)
+                RoundedRectangle(pos=(-cw * 0.5, -ch * 0.5), size=(cw, ch), radius=[dp(5) * sc])
+                Color(1.0, 0.85, 0.55, alpha * 0.75)
+                Line(rounded_rectangle=(-cw * 0.44, -ch * 0.40, cw * 0.88, ch * 0.80, dp(3) * sc), width=0.9)
+                Color(0.03, 0.02, 0.02, alpha)
+                notch_r = ch * 0.16
+                Ellipse(pos=(-cw * 0.5 - notch_r, -notch_r), size=(notch_r * 2, notch_r * 2))
+                Ellipse(pos=(cw * 0.5 - notch_r, -notch_r), size=(notch_r * 2, notch_r * 2))
+                Color(1.0, 0.90, 0.65, alpha * 0.8)
+                Line(points=[cw * 0.18, -ch * 0.34, cw * 0.18, ch * 0.34], width=0.9)
+                Color(1.0, 0.96, 0.88, alpha)
+                draw_btc_emblem(-cw * 0.24, 0, ch * 0.30, lw=max(1.0, 1.3 * sc))
                 PopMatrix()
-            self.coupons = alive_coupons
 
-        self.lbl_btc.center = (cx, cy + dp(4))
-        self.lbl_sub.center = (cx, cy - dp(21))
-
+                cp["lbl"].center = (mx + cw * 0.01, my)
+                cp["lbl"].font_size = f"{max(6.0, 10.5 * sc):.1f}sp"
+                cp["lbl"].color = (1.0, 0.97, 0.90, alpha)
+            self.coupons = alive
 
 class CardBox(BoxLayout):
-    def __init__(self, bg=(0.08, 0.07, 0.10, 0.92), border=(0.35, 0.24, 0.14, 0.85), glow=(0.95, 0.55, 0.09, 0.045), radius=14, **kwargs):
+    def __init__(self, bg=(0.08, 0.065, 0.055, 0.92), border=(0.42, 0.26, 0.12, 0.85), glow=(0.95, 0.52, 0.08, 0.045), radius=14, **kwargs):
         super().__init__(**kwargs)
         self.rad = dp(radius)
         with self.canvas.before:
@@ -280,9 +289,9 @@ class RoundProgress(Widget):
         super().__init__(size_hint_y=None, height=dp(4), **kwargs)
         self.value = 0.0
         with self.canvas:
-            Color(0.14, 0.12, 0.18, 0.9)
+            Color(0.16, 0.12, 0.09, 0.9)
             self._bg = RoundedRectangle(pos=self.pos, size=self.size, radius=[dp(2)])
-            self._c_fg = Color(0.97, 0.58, 0.10, 0.95)
+            self._c_fg = Color(0.97, 0.56, 0.08, 0.95)
             self._fg = RoundedRectangle(pos=self.pos, size=(0, self.height), radius=[dp(2)])
         self.bind(pos=self._upd, size=self._upd)
 
@@ -301,20 +310,20 @@ class RoundProgress(Widget):
 class SunActionButton(ButtonBehavior, CardBox):
     def __init__(self, **kwargs):
         super().__init__(
-            orientation="horizontal", bg=(0.24, 0.15, 0.07, 0.98), border=(0.96, 0.56, 0.10, 0.95),
-            glow=(0.98, 0.58, 0.10, 0.08), radius=14, padding=[dp(14), dp(8)], spacing=dp(10),
+            orientation="horizontal", bg=(0.24, 0.14, 0.06, 0.98), border=(0.96, 0.54, 0.08, 0.95),
+            glow=(0.98, 0.56, 0.08, 0.08), radius=14, padding=[dp(14), dp(8)], spacing=dp(10),
             size_hint_y=None, height=dp(56), **kwargs
         )
         dot_box = Widget(size_hint=(None, None), size=(dp(12), dp(12)), pos_hint={"center_y": 0.5})
         with dot_box.canvas:
-            self._dot_c = Color(0.98, 0.60, 0.12, 1)
+            self._dot_c = Color(0.98, 0.58, 0.10, 1)
             self._dot = Ellipse(pos=dot_box.pos, size=dot_box.size)
         dot_box.bind(pos=lambda w, _: setattr(self._dot, "pos", w.pos))
         self.add_widget(dot_box)
 
         txt_col = BoxLayout(orientation="vertical", spacing=dp(1))
         self.main_lbl = Label(text="ЗАЖЕЧЬ СОЛНЦЕ BITCOIN", bold=True, font_size="13.5sp", color=(0.99, 0.68, 0.18, 1), halign="left", valign="bottom")
-        self.sub_lbl = Label(text="Сбор купонов в P2P-кубышку + соло-блок BTC", font_size="10.5sp", color=(0.76, 0.74, 0.80, 1), halign="left", valign="top")
+        self.sub_lbl = Label(text="Сбор купонов в P2P-кубышку + соло-блок BTC", font_size="10.5sp", color=(0.78, 0.75, 0.72, 1), halign="left", valign="top")
         self.main_lbl.bind(size=self.main_lbl.setter("text_size"))
         self.sub_lbl.bind(size=self.sub_lbl.setter("text_size"))
         txt_col.add_widget(self.main_lbl)
@@ -334,13 +343,12 @@ class SunActionButton(ButtonBehavior, CardBox):
             self.state_lbl.text = "В игре"
             self.state_lbl.color = (0.30, 0.92, 0.58, 1)
         else:
-            self.set_colors((0.24, 0.15, 0.07, 0.98), (0.96, 0.56, 0.10, 0.95), (0.98, 0.58, 0.10, 0.08))
-            self._dot_c.rgba = (0.98, 0.60, 0.12, 1)
+            self.set_colors((0.24, 0.14, 0.06, 0.98), (0.96, 0.54, 0.08, 0.95), (0.98, 0.56, 0.08, 0.08))
+            self._dot_c.rgba = (0.98, 0.58, 0.10, 1)
             self.main_lbl.text = "ЗАЖЕЧЬ СОЛНЦЕ BITCOIN"
             self.main_lbl.color = (0.99, 0.68, 0.18, 1)
             self.state_lbl.text = "Пуск"
             self.state_lbl.color = (0.99, 0.68, 0.18, 1)
-
 
 class LOTMinerApp(App):
     def build(self):
@@ -366,12 +374,12 @@ class LOTMinerApp(App):
         start_mobile_p2p_server(self.p2p, port=8545)
 
         root = FloatLayout()
-        self.solar_widget = BitcoinSolarSystemWidget()
+        self.solar_widget = RealisticBitcoinSunWidget()
         root.add_widget(self.solar_widget)
 
         screen = BoxLayout(orientation="vertical", padding=[dp(12), dp(10), dp(12), dp(10)], spacing=dp(6))
 
-        top_grid = BoxLayout(orientation="vertical", size_hint_y=None, height=dp(62), spacing=dp(5))
+        top_grid = BoxLayout(orientation="vertical", size_hint_y=None, height=dp(60), spacing=dp(4))
         row1 = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(28), spacing=dp(5))
         row2 = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(28), spacing=dp(5))
 
@@ -383,15 +391,15 @@ class LOTMinerApp(App):
         self.tickets_lbl = Label(text="Билетов: 0", bold=True, font_size="10.5sp", color=(0.99, 0.74, 0.24, 1))
         pill_tkt.add_widget(self.tickets_lbl)
 
-        pill_shr = CardBox(bg=(0.09, 0.10, 0.16, 0.92), border=(0.32, 0.45, 0.78, 0.85), radius=12, padding=[dp(6), 0], size_hint_x=0.33)
-        self.shares_lbl = Label(text="Шар: 0", bold=True, font_size="10.5sp", color=(0.58, 0.76, 1.0, 1))
+        pill_shr = CardBox(bg=(0.12, 0.09, 0.07, 0.92), border=(0.55, 0.36, 0.16, 0.85), radius=12, padding=[dp(6), 0], size_hint_x=0.33)
+        self.shares_lbl = Label(text="Шар: 0", bold=True, font_size="10.5sp", color=(0.95, 0.78, 0.48, 1))
         pill_shr.add_widget(self.shares_lbl)
 
         for p in (pill_spd, pill_tkt, pill_shr):
             row1.add_widget(p)
 
-        pill_blk = CardBox(bg=(0.16, 0.08, 0.10, 0.92), border=(0.78, 0.32, 0.35, 0.85), radius=12, padding=[dp(6), 0], size_hint_x=0.46)
-        self.blocks_lbl = Label(text="Блоков BTC: 0", bold=True, font_size="10.5sp", color=(1.0, 0.55, 0.50, 1))
+        pill_blk = CardBox(bg=(0.16, 0.08, 0.07, 0.92), border=(0.78, 0.32, 0.25, 0.85), radius=12, padding=[dp(6), 0], size_hint_x=0.46)
+        self.blocks_lbl = Label(text="Блоков BTC: 0", bold=True, font_size="10.5sp", color=(1.0, 0.58, 0.45, 1))
         pill_blk.add_widget(self.blocks_lbl)
 
         pill_won = CardBox(bg=(0.14, 0.10, 0.05, 0.94), border=(0.82, 0.52, 0.15, 0.90), radius=12, padding=[dp(6), 0], size_hint_x=0.54)
@@ -404,11 +412,9 @@ class LOTMinerApp(App):
         top_grid.add_widget(row2)
         screen.add_widget(top_grid)
 
-        screen.add_widget(Widget(size_hint_y=1.0))
-
-        wallet_card = CardBox(orientation="vertical", bg=(0.075, 0.068, 0.095, 0.92), border=(0.42, 0.28, 0.15, 0.85), radius=14, padding=[dp(10), dp(7)], spacing=dp(5), size_hint_y=None, height=dp(76))
+        wallet_card = CardBox(orientation="vertical", bg=(0.08, 0.065, 0.052, 0.92), border=(0.48, 0.30, 0.13, 0.85), radius=14, padding=[dp(10), dp(6)], spacing=dp(4), size_hint_y=None, height=dp(74))
         cap_row = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(20), spacing=dp(4))
-        addr_cap = Label(text="BTC-адрес:", font_size="11sp", color=(0.86, 0.84, 0.90, 1), halign="left", valign="middle")
+        addr_cap = Label(text="BTC-адрес:", font_size="11sp", color=(0.88, 0.84, 0.78, 1), halign="left", valign="middle")
         addr_cap.bind(size=addr_cap.setter("text_size"))
 
         self.core_btn = Button(text="Ядра: 4", font_size="10sp", bold=True, color=(0.99, 0.74, 0.24, 1), background_normal="", background_color=(0.24, 0.16, 0.07, 0.95), size_hint_x=None, width=dp(66))
@@ -425,22 +431,25 @@ class LOTMinerApp(App):
         self.addr_input = TextInput(
             text=self.load_wallet(), hint_text="Вставьте BTC-адрес (1... или bc1...)", multiline=False, font_size="13sp",
             background_normal="", background_active="", background_disabled_normal="",
-            background_color=(0.04, 0.038, 0.055, 0.96), foreground_color=(0.96, 0.95, 0.98, 1),
-            disabled_foreground_color=(0.82, 0.80, 0.86, 1), hint_text_color=(0.48, 0.46, 0.54, 1),
+            background_color=(0.045, 0.038, 0.032, 0.96), foreground_color=(0.98, 0.95, 0.90, 1),
+            disabled_foreground_color=(0.84, 0.80, 0.74, 1), hint_text_color=(0.52, 0.48, 0.42, 1),
             cursor_color=(0.98, 0.60, 0.12, 1), padding=[dp(10), dp(8)], size_hint_y=None, height=dp(36),
         )
         wallet_card.add_widget(self.addr_input)
         screen.add_widget(wallet_card)
 
+        screen.add_widget(Widget(size_hint_y=1.0))
+
         self.pilot_btn = SunActionButton()
         self.pilot_btn.bind(on_press=self.toggle_mining)
         screen.add_widget(self.pilot_btn)
         self.prog_bar = RoundProgress()
+
         screen.add_widget(self.prog_bar)
 
         engine_tag = "C-ядро ARM" if C_MINER else "Python"
-        log_box = CardBox(bg=(0.045, 0.042, 0.062, 0.92), border=(0.26, 0.20, 0.34, 0.78), radius=10, padding=dp(7), size_hint_y=None, height=dp(46))
-        self.log_lbl = Label(text=f"[{time.strftime('%H:%M:%S')}] Движок: {engine_tag} ({self.active_cores} яд.). Нажмите Пуск.", font_size="11sp", color=(0.86, 0.85, 0.90, 1), halign="left", valign="middle")
+        log_box = CardBox(bg=(0.05, 0.04, 0.035, 0.92), border=(0.30, 0.20, 0.12, 0.78), radius=10, padding=dp(7), size_hint_y=None, height=dp(44))
+        self.log_lbl = Label(text=f"[{time.strftime('%H:%M:%S')}] Движок: {engine_tag} ({self.active_cores} яд.). Нажмите Пуск.", font_size="11sp", color=(0.88, 0.85, 0.80, 1), halign="left", valign="middle")
         self.log_lbl.bind(size=self.log_lbl.setter("text_size"))
         log_box.add_widget(self.log_lbl)
         screen.add_widget(log_box)
@@ -455,7 +464,6 @@ class LOTMinerApp(App):
         self.core_btn.text = f"Ядра: {self.active_cores}"
         self.ui_update(log_text=f"Выбрано потоков/ядер: {self.active_cores}")
 
-
     def open_p2p_popup(self, _instance):
         box = BoxLayout(orientation="vertical", padding=dp(12), spacing=dp(8))
         my_addr = f"{get_local_ip()}:8545"
@@ -464,7 +472,7 @@ class LOTMinerApp(App):
             known_cnt = len(self.p2p.peers)
 
         info = Label(
-            text=f"Ваш P2P-узел: {my_addr}\nАктивных планет-соседей: {alive_cnt} (в базе: {known_cnt})\nДобавьте IP телефона друга или узла:",
+            text=f"Ваш P2P-узел: {my_addr}\nАктивных узлов-соседей: {alive_cnt} (в базе: {known_cnt})\nДобавьте IP телефона друга или узла:",
             font_size="12sp", halign="left", valign="middle", size_hint_y=None, height=dp(58)
         )
         info.bind(size=info.setter("text_size"))
@@ -490,7 +498,7 @@ class LOTMinerApp(App):
         def _add(_):
             val = peer_in.text.strip()
             if self.p2p.add_peer(val):
-                self.ui_update(log_text=f"Добавлена новая планета P2P: {val}")
+                self.ui_update(log_text=f"Добавлен новый узел P2P: {val}")
             pop.dismiss()
 
         btn_copy.bind(on_press=_copy)
@@ -628,7 +636,7 @@ class LOTMinerApp(App):
             eng = "C-ядро" if C_MINER else "Python"
             self.ui_update(log_text=f"{host} | {eng} ({self.active_cores} яд.)...", prog=0.05, prog_col=(0.98, 0.60, 0.12, 0.95))
             try:
-                p_sock.sendall(b'{"id":1,"method":"mining.subscribe","params":["LOT_Solar_C/1.6"]}\n')
+                p_sock.sendall(b'{"id":1,"method":"mining.subscribe","params":["LOT_Solar_C/1.7"]}\n')
                 p_sock.sendall(f'{{"id":2,"method":"mining.authorize","params":["{wallet}","x"]}}\n'.encode())
             except Exception:
                 continue
@@ -674,7 +682,7 @@ class LOTMinerApp(App):
                         self.current_job = msg["params"]
                         self.job_version += 1
                         if self.current_job[1] != self.last_ticket_prevhash:
-                            self.ui_update(log_text="Новый блок BTC! Планеты шлют купоны...", prog=0.08, prog_col=(0.98, 0.60, 0.12, 0.95))
+                            self.ui_update(log_text="Новый блок BTC! Купоны летят к Солнцу...", prog=0.08, prog_col=(0.98, 0.60, 0.12, 0.95))
             try:
                 p_sock.close()
             except Exception:
