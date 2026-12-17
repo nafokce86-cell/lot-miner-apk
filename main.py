@@ -22,9 +22,10 @@ from kivy.uix.label import Label
 from kivy.uix.textinput import TextInput
 from kivy.uix.widget import Widget
 
+from lot_p2p import MobileP2PNode, start_mobile_p2p_server, broadcast_gossip, get_local_ip
+
 Window.clearcolor = (0.038, 0.032, 0.026, 1)
 
-SERVER_URL = "http://" + "192.168.1.3:8545"
 POOLS = [("public-pool.io", 21496), ("solo.ckpool.org", 3333)]
 dsha = lambda b: hashlib.sha256(hashlib.sha256(b).digest()).digest()
 
@@ -239,7 +240,6 @@ class BlockCubeWidget(Widget):
             Line(points=[mid_p[0], mid_p[1], bot_m[0], bot_m[1]], width=1.3)
         self.lbl_tag.center = (cx, cy + h_side * 0.5)
 
-
 class CrowdSilhouetteWidget(Widget):
     def __init__(self, **kwargs):
         super().__init__(size_hint_y=None, height=dp(88), **kwargs)
@@ -298,7 +298,6 @@ class CardBox(BoxLayout):
         self._r_bg.pos = self.pos
         self._r_bg.size = self.size
         self._r_bd.rounded_rectangle = (self.x, self.y, self.width, self.height, self.rad)
-
 class RoundProgress(Widget):
     def __init__(self, **kwargs):
         super().__init__(size_hint_y=None, height=dp(4), **kwargs)
@@ -338,7 +337,7 @@ class CubeActionButton(ButtonBehavior, CardBox):
 
         txt_col = BoxLayout(orientation="vertical", spacing=dp(1))
         self.main_lbl = Label(text="ПОДКЛЮЧИТЬ BTC К БЛОКУ", bold=True, font_size="13.5sp", color=(0.98, 0.65, 0.15, 1), halign="left", valign="bottom")
-        self.sub_lbl = Label(text="1 билет в лотерею LOT + соло-блок BTC", font_size="10.5sp", color=(0.76, 0.73, 0.68, 1), halign="left", valign="top")
+        self.sub_lbl = Label(text="1 билет в P2P-кубышку LOT + соло-блок BTC", font_size="10.5sp", color=(0.76, 0.73, 0.68, 1), halign="left", valign="top")
         self.main_lbl.bind(size=self.main_lbl.setter("text_size"))
         self.sub_lbl.bind(size=self.sub_lbl.setter("text_size"))
         txt_col.add_widget(self.main_lbl)
@@ -372,7 +371,11 @@ class LOTMinerApp(App):
         self.won_lot = 0
         self.total_hashes = 0
         self.last_ticket_prevhash = ""
+        os.makedirs(self.user_data_dir, exist_ok=True)
         self.cfg_file = os.path.join(self.user_data_dir, "lot_cfg.json")
+
+        self.p2p = MobileP2PNode(data_dir=self.user_data_dir)
+        start_mobile_p2p_server(self.p2p, port=8545)
 
         root = FloatLayout()
         self.top_coupon = HangingCoupon()
@@ -405,7 +408,7 @@ class LOTMinerApp(App):
         cap_row = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(16))
         addr_cap = Label(text="Адрес BTC-кошелька:", font_size="11.5sp", color=(0.86, 0.82, 0.75, 1), halign="left", valign="middle")
         addr_cap.bind(size=addr_cap.setter("text_size"))
-        self.node_lbl = Label(text="Узел: проверка...", font_size="10.5sp", color=(0.98, 0.72, 0.22, 1), size_hint_x=None, width=dp(105), halign="right", valign="middle")
+        self.node_lbl = Label(text="P2P: запуск...", font_size="10.5sp", color=(0.25, 0.88, 0.55, 1), size_hint_x=None, width=dp(125), halign="right", valign="middle")
         self.node_lbl.bind(size=self.node_lbl.setter("text_size"))
         cap_row.add_widget(addr_cap)
         cap_row.add_widget(self.node_lbl)
@@ -428,7 +431,7 @@ class LOTMinerApp(App):
         screen.add_widget(self.prog_bar)
 
         log_box = CardBox(bg=(0.045, 0.040, 0.035, 0.90), border=(0.24, 0.18, 0.10, 0.75), glow=(0.95, 0.55, 0.09, 0.035), radius=10, padding=dp(8), size_hint_y=None, height=dp(58))
-        self.log_lbl = Label(text=f"[{time.strftime('%H:%M:%S')}] Блок готов. Введите адрес BTC и нажмите кнопку.", font_size="11.5sp", color=(0.86, 0.84, 0.80, 1), halign="left", valign="top")
+        self.log_lbl = Label(text=f"[{time.strftime('%H:%M:%S')}] P2P-узел активен. Введите адрес BTC и нажмите Пуск.", font_size="11.5sp", color=(0.86, 0.84, 0.80, 1), halign="left", valign="top")
         self.log_lbl.bind(size=self.log_lbl.setter("text_size"))
         log_box.add_widget(self.log_lbl)
         screen.add_widget(log_box)
@@ -446,29 +449,27 @@ class LOTMinerApp(App):
     def sync_loop(self):
         while True:
             self.fetch_lot_stats()
-            time.sleep(15)
+            time.sleep(10)
 
     def fetch_lot_stats(self):
         addr = self.addr_input.text.strip() if hasattr(self, "addr_input") else self.load_wallet()
-        online = False
-        try:
-            raw = urllib.request.urlopen(SERVER_URL + "/api/state", timeout=3).read().decode("utf-8", errors="ignore")
-            data = json.loads(raw)
-            online = True
-            acc = data.get("accounts", {}).get(addr)
-            if acc:
-                val = round(int(acc.get("balance", "0")) / (10**18), 4)
-                self.won_lot = val
-                self.ui_update(won=val)
-        except Exception:
-            pass
+        with self.p2p.lock:
+            peers_cnt = len(self.p2p.peers)
+            acc = self.p2p.accounts.get(addr)
+            val = round(int(acc.get("balance", "0")) / (10**18), 4) if acc else 0
 
-        if online:
-            Clock.schedule_once(lambda _: setattr(self.node_lbl, "text", "Узел: Онлайн"), 0)
-            Clock.schedule_once(lambda _: setattr(self.node_lbl, "color", (0.25, 0.88, 0.55, 1)), 0)
-        else:
-            Clock.schedule_once(lambda _: setattr(self.node_lbl, "text", "Узел: Офлайн"), 0)
-            Clock.schedule_once(lambda _: setattr(self.node_lbl, "color", (0.95, 0.40, 0.35, 1)), 0)
+        self.won_lot = val
+        self.ui_update(won=val)
+        Clock.schedule_once(lambda _: setattr(self.node_lbl, "text", f"P2P: {peers_cnt + 1} узл."), 0)
+        Clock.schedule_once(lambda _: setattr(self.node_lbl, "color", (0.25, 0.88, 0.55, 1)), 0)
+
+        if self.running and addr:
+            khs_txt = self.speed_pill.text.split()[0] if hasattr(self, "speed_pill") else "0"
+            try:
+                khs_val = float(khs_txt)
+            except Exception:
+                khs_val = 0.0
+            broadcast_gossip(self.p2p, {"type": "ping", "addr": addr, "khs": khs_val, "device": "Android P2P"})
 
     def load_wallet(self):
         try:
@@ -500,7 +501,6 @@ class LOTMinerApp(App):
             if prog is not None:
                 self.prog_bar.set_progress(prog, prog_col)
         Clock.schedule_once(_upd, 0)
-
     def toggle_mining(self, _instance):
         if not self.running:
             addr = self.addr_input.text.strip()
@@ -536,20 +536,9 @@ class LOTMinerApp(App):
         return None, ""
 
     def send_share(self, wallet, header_hex):
-        try:
-            payload = json.dumps({"btc_address": wallet, "header_hex": header_hex}).encode("utf-8")
-            req = urllib.request.Request(SERVER_URL + "/submit_share", data=payload, headers={"Content-Type": "application/json"})
-            resp = urllib.request.urlopen(req, timeout=6).read().decode("utf-8")
-            data = json.loads(resp)
-            threading.Thread(target=self.fetch_lot_stats, daemon=True).start()
-            return True, data.get("message", "Билет принят узлом LOT")
-        except urllib.error.HTTPError as e:
-            try:
-                return False, json.loads(e.read().decode("utf-8")).get("message", f"HTTP {e.code}")
-            except Exception:
-                return False, f"HTTP {e.code}"
-        except Exception as e:
-            return False, f"Узел LOT недоступен ({e})"
+        ok, ans = self.p2p.submit_share(wallet, header_hex, broadcast=True)
+        threading.Thread(target=self.fetch_lot_stats, daemon=True).start()
+        return ok, ans
 
     def miner_loop(self, wallet):
         while self.running:
@@ -564,7 +553,7 @@ class LOTMinerApp(App):
 
             self.ui_update(log_text=f"Подключено к {host}. Соло-майнинг BTC...", prog=0.05, prog_col=(0.97, 0.58, 0.10, 0.95))
             try:
-                p_sock.sendall(b'{"id":1,"method":"mining.subscribe","params":["LOT_Android_APK/1.0"]}\n')
+                p_sock.sendall(b'{"id":1,"method":"mining.subscribe","params":["LOT_Android_P2P/1.2"]}\n')
                 p_sock.sendall(f'{{"id":2,"method":"mining.authorize","params":["{wallet}","x"]}}\n'.encode())
                 p_sock.settimeout(0.2)
             except Exception:
@@ -645,7 +634,7 @@ class LOTMinerApp(App):
                             self.shares_sent += 1
                         self.ui_update(
                             tickets=self.shares_sent,
-                            log_text=f"Билет за блок отправлен ({ans}).\nПродолжаем соло-майнинг BTC...",
+                            log_text=f"Билет в P2P-сеть ({ans}).\nПродолжаем соло-майнинг BTC...",
                             prog=1.0, prog_col=(0.25, 0.88, 0.55, 0.95),
                         )
 
