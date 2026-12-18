@@ -1,5 +1,8 @@
+#include <arm_neon.h>
+
 typedef unsigned char uint8_t;
 typedef unsigned int uint32_t;
+typedef unsigned long uint64_t;
 
 static void my_memcpy(void *dst, const void *src, uint32_t n) {
     uint8_t *d = (uint8_t *)dst;
@@ -19,30 +22,52 @@ static const uint32_t K[64] = {
     0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
 };
 
-#define ROTR(x,n) (((x) >> (n)) | ((x) << (32 - (n))))
+#define SHA256_ROUND_4(s0, s1, w, k_idx) do { \
+    uint32x4_t kv = vld1q_u32(&K[k_idx]); \
+    uint32x4_t t = vaddq_u32(w, kv); \
+    uint32x4_t s0_orig = s0; \
+    s0 = vsha256hq_u32(s0, s1, t); \
+    s1 = vsha256h2q_u32(s1, s0_orig, t); \
+} while (0)
 
-static void sha256_transform(uint32_t state[8], const uint32_t block[16]) {
-    uint32_t w[64], a, b, c, d, e, f, g, h, t1, t2;
-    for (int i = 0; i < 16; i++) w[i] = block[i];
-    for (int i = 16; i < 64; i++) {
-        uint32_t s0 = ROTR(w[i-15], 7) ^ ROTR(w[i-15], 18) ^ (w[i-15] >> 3);
-        uint32_t s1 = ROTR(w[i-2], 17) ^ ROTR(w[i-2], 19) ^ (w[i-2] >> 10);
-        w[i] = w[i-16] + s0 + w[i-7] + s1;
-    }
-    a = state[0]; b = state[1]; c = state[2]; d = state[3];
-    e = state[4]; f = state[5]; g = state[6]; h = state[7];
-    for (int i = 0; i < 64; i++) {
-        uint32_t S1 = ROTR(e, 6) ^ ROTR(e, 11) ^ ROTR(e, 25);
-        uint32_t ch = (e & f) ^ ((~e) & g);
-        t1 = h + S1 + ch + K[i] + w[i];
-        uint32_t S0 = ROTR(a, 2) ^ ROTR(a, 13) ^ ROTR(a, 22);
-        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-        t2 = S0 + maj;
-        h = g; g = f; f = e; e = d + t1;
-        d = c; c = b; b = a; a = t1 + t2;
-    }
-    state[0] += a; state[1] += b; state[2] += c; state[3] += d;
-    state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+#define SHA256_MSG_4(w0, w1, w2, w3) do { \
+    w0 = vsha256su0q_u32(w0, w1); \
+    w0 = vsha256su1q_u32(w0, w2, w3); \
+} while (0)
+
+static inline void sha256_transform_hw(uint32_t state[8], const uint32_t block[16]) {
+    uint32x4_t s0 = vld1q_u32(&state[0]);
+    uint32x4_t s1 = vld1q_u32(&state[4]);
+    uint32x4_t s0_init = s0;
+    uint32x4_t s1_init = s1;
+
+    uint32x4_t w0 = vld1q_u32(&block[0]);
+    uint32x4_t w1 = vld1q_u32(&block[4]);
+    uint32x4_t w2 = vld1q_u32(&block[8]);
+    uint32x4_t w3 = vld1q_u32(&block[12]);
+
+    SHA256_ROUND_4(s0, s1, w0, 0);
+    SHA256_ROUND_4(s0, s1, w1, 4);
+    SHA256_ROUND_4(s0, s1, w2, 8);
+    SHA256_ROUND_4(s0, s1, w3, 12);
+
+    SHA256_MSG_4(w0, w1, w2, w3); SHA256_ROUND_4(s0, s1, w0, 16);
+    SHA256_MSG_4(w1, w2, w3, w0); SHA256_ROUND_4(s0, s1, w1, 20);
+    SHA256_MSG_4(w2, w3, w0, w1); SHA256_ROUND_4(s0, s1, w2, 24);
+    SHA256_MSG_4(w3, w0, w1, w2); SHA256_ROUND_4(s0, s1, w3, 28);
+
+    SHA256_MSG_4(w0, w1, w2, w3); SHA256_ROUND_4(s0, s1, w0, 32);
+    SHA256_MSG_4(w1, w2, w3, w0); SHA256_ROUND_4(s0, s1, w1, 36);
+    SHA256_MSG_4(w2, w3, w0, w1); SHA256_ROUND_4(s0, s1, w2, 40);
+    SHA256_MSG_4(w3, w0, w1, w2); SHA256_ROUND_4(s0, s1, w3, 44);
+
+    SHA256_MSG_4(w0, w1, w2, w3); SHA256_ROUND_4(s0, s1, w0, 48);
+    SHA256_MSG_4(w1, w2, w3, w0); SHA256_ROUND_4(s0, s1, w1, 52);
+    SHA256_MSG_4(w2, w3, w0, w1); SHA256_ROUND_4(s0, s1, w2, 56);
+    SHA256_MSG_4(w3, w0, w1, w2); SHA256_ROUND_4(s0, s1, w3, 60);
+
+    vst1q_u32(&state[0], vaddq_u32(s0, s0_init));
+    vst1q_u32(&state[4], vaddq_u32(s1, s1_init));
 }
 
 static inline uint32_t bswap32(uint32_t x) {
@@ -61,7 +86,7 @@ uint32_t mine_batch(const uint8_t header76[76], uint32_t start_nonce, uint32_t c
         memcpy(&v, header76 + i * 4, 4);
         block1[i] = bswap32(v);
     }
-    sha256_transform(midstate, block1);
+    sha256_transform_hw(midstate, block1);
 
     uint32_t tail_base[16] = {0};
     for (int i = 0; i < 3; i++) {
@@ -72,25 +97,27 @@ uint32_t mine_batch(const uint8_t header76[76], uint32_t start_nonce, uint32_t c
     tail_base[4] = 0x80000000u;
     tail_base[15] = 640u;
 
+    uint32_t blk[16];
+    memcpy(blk, tail_base, 64);
+
+    uint32_t blk2[16] = {0};
+    blk2[8] = 0x80000000u;
+    blk2[15] = 256u;
+
     for (uint32_t i = 0; i < count; i++) {
         uint32_t nonce = start_nonce + i;
         uint32_t st1[8];
         memcpy(st1, midstate, 32);
 
-        uint32_t blk[16];
-        memcpy(blk, tail_base, 64);
         blk[3] = bswap32(nonce);
-        sha256_transform(st1, blk);
+        sha256_transform_hw(st1, blk);
 
         uint32_t st2[8] = {
             0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
             0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
         };
-        uint32_t blk2[16] = {
-            st1[0], st1[1], st1[2], st1[3], st1[4], st1[5], st1[6], st1[7],
-            0x80000000u, 0, 0, 0, 0, 0, 0, 256u
-        };
-        sha256_transform(st2, blk2);
+        memcpy(blk2, st1, 32);
+        sha256_transform_hw(st2, blk2);
 
         uint32_t w7 = bswap32(st2[7]);
         if ((w7 & 0xffff0000u) == 0 && ((w7 >> 8) & 0xffu) < 16u) {
