@@ -1,0 +1,337 @@
+import ctypes
+import hashlib
+import json
+import os
+import random
+import socket
+import struct
+import threading
+import time
+from lot_p2p import MobileP2PNode, start_mobile_p2p_server
+
+POOLS = [("public-pool.io", 21496), ("solo.ckpool.org", 3333)]
+dsha = lambda b: hashlib.sha256(hashlib.sha256(b).digest()).digest()
+
+def get_android_data_dir() -> str:
+    try:
+        from jnius import autoclass
+        try:
+            PythonService = autoclass("org.kivy.android.PythonService")
+            if PythonService.mService:
+                path = PythonService.mService.getFilesDir().getAbsolutePath()
+                os.makedirs(path, exist_ok=True)
+                return path
+        except Exception:
+            pass
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        if PythonActivity.mActivity:
+            path = PythonActivity.mActivity.getFilesDir().getAbsolutePath()
+            os.makedirs(path, exist_ok=True)
+            return path
+    except Exception:
+        pass
+    base = os.path.abspath(".")
+    os.makedirs(base, exist_ok=True)
+    return base
+
+def load_c_miner():
+    try:
+        from jnius import autoclass
+        lib_dir = None
+        try:
+            PythonService = autoclass("org.kivy.android.PythonService")
+            if PythonService.mService:
+                lib_dir = PythonService.mService.getApplicationInfo().nativeLibraryDir
+        except Exception:
+            pass
+        if not lib_dir:
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            lib_dir = PythonActivity.mActivity.getApplicationInfo().nativeLibraryDir
+        so_path = os.path.join(lib_dir, "libfast_miner.so")
+        lib = ctypes.CDLL(so_path)
+        lib.mine_batch.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.mine_batch.restype = ctypes.c_uint32
+        return lib
+    except Exception:
+        return None
+
+def swap32_hex(h: str) -> bytes:
+    b = bytes.fromhex(h)
+    return b"".join(b[i:i + 4][::-1] for i in range(0, len(b), 4))
+
+def nbits_to_target(nbits_hex: str) -> int:
+    b = bytes.fromhex(nbits_hex)
+    return int.from_bytes(b[1:], "big") * (1 << (8 * (b[0] - 3)))
+
+class MinerEngine:
+    def __init__(self, data_dir=None, client_tag="LOT_Chip_BG/3.2"):
+        self.data_dir = data_dir or get_android_data_dir()
+        os.makedirs(self.data_dir, exist_ok=True)
+        self.client_tag = client_tag
+        self.cfg_file = os.path.join(self.data_dir, "lot_cfg.json")
+        self.stats_file = os.path.join(self.data_dir, "lot_miner_stats.json")
+        self.cmd_file = os.path.join(self.data_dir, "lot_miner_cmd.json")
+        self.running = False
+        self.wallet = ""
+        self.active_cores = 4
+        self.tickets_sent = 0
+        self.shares_found = 0
+        self.btc_blocks_found = 0
+        self.total_hashes = 0
+        self.current_khs = 0.0
+        self.log_text = "Контроллер в режиме ожидания. Подайте питание."
+        self.prog = 0.0
+        self.ticket_ready = False
+        self.hash_lock = threading.Lock()
+        self.current_job = None
+        self.job_version = 0
+        self.en1 = ""
+        self.en2_size = 4
+        self.pool_sock = None
+        self.last_ticket_prevhash = ""
+        self.c_miner = load_c_miner()
+        self._load_saved_state()
+        self.p2p = MobileP2PNode(data_dir=self.data_dir)
+        start_mobile_p2p_server(self.p2p, port=8545)
+
+    def _load_saved_state(self):
+        try:
+            if os.path.exists(self.stats_file):
+                with open(self.stats_file, "r", encoding="utf-8") as f:
+                    st = json.load(f)
+                self.tickets_sent = int(st.get("tickets_sent", 0))
+                self.shares_found = int(st.get("shares_found", 0))
+                self.btc_blocks_found = int(st.get("btc_blocks_found", 0))
+                self.last_ticket_prevhash = st.get("last_ticket_prevhash", "")
+        except Exception:
+            pass
+
+    def save_stats(self):
+        try:
+            with self.p2p.lock:
+                peers_cnt = len(self.p2p.active_peers)
+                lot_h = self.p2p.lot_height
+                acc = self.p2p.accounts.get(self.wallet)
+                won_lot = round(int(acc.get("balance", "0")) / (10**18), 4) if acc else 0
+            with self.hash_lock:
+                data = {
+                    "running": self.running,
+                    "wallet": self.wallet,
+                    "active_cores": self.active_cores,
+                    "khs": self.current_khs,
+                    "tickets_sent": self.tickets_sent,
+                    "shares_found": self.shares_found,
+                    "btc_blocks_found": self.btc_blocks_found,
+                    "won_lot": won_lot,
+                    "peers_cnt": peers_cnt,
+                    "lot_height": lot_h,
+                    "log_text": self.log_text,
+                    "prog": self.prog,
+                    "ticket_ready": self.ticket_ready,
+                    "last_ticket_prevhash": self.last_ticket_prevhash,
+                    "engine": "ARMv8 Crypto" if self.c_miner else "Python",
+                    "ts": time.time(),
+                }
+            tmp = self.stats_file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+            os.replace(tmp, self.stats_file)
+        except Exception:
+            pass
+
+    def start_mining(self, wallet, cores=4):
+        if self.running:
+            return
+        self.wallet = wallet
+        self.active_cores = cores
+        self.running = True
+        self.log_text = f"Питание подано на чип ({cores} яд.)..."
+        self.save_stats()
+        threading.Thread(target=self.pool_reader_loop, daemon=True).start()
+        for tid in range(self.active_cores):
+            threading.Thread(target=self.hash_worker_loop, args=(tid,), daemon=True).start()
+
+    def stop_mining(self):
+        self.running = False
+        self.current_khs = 0.0
+        self.prog = 0.0
+        self.ticket_ready = False
+        self.log_text = "Питание отключено. Чип остановлен."
+        if self.pool_sock:
+            try:
+                self.pool_sock.close()
+            except Exception:
+                pass
+        self.save_stats()
+
+    def connect_pool(self):
+        for host, port in POOLS:
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.settimeout(8)
+                s.connect((host, port))
+                s.settimeout(0.25)
+                return s, host
+            except Exception:
+                continue
+        return None, ""
+
+    def pool_reader_loop(self):
+        t0 = time.time()
+        last_hashes = 0
+        while self.running:
+            p_sock, host = self.connect_pool()
+            if not p_sock:
+                self.current_khs = 0.0
+                self.log_text = "Шлюз BTC недоступен, повтор через 15 сек..."
+                self.save_stats()
+                for _ in range(15):
+                    if not self.running:
+                        return
+                    time.sleep(1)
+                continue
+            self.pool_sock = p_sock
+            eng = "ARMv8 Crypto" if self.c_miner else "Python"
+            self.log_text = f"Канал {host} | {eng} ({self.active_cores} яд.)"
+            self.prog = 0.05
+            self.save_stats()
+            try:
+                sub_msg = f'{{"id":1,"method":"mining.subscribe","params":["{self.client_tag}"]}}\n'
+                auth_msg = f'{{"id":2,"method":"mining.authorize","params":["{self.wallet}","x"]}}\n'
+                p_sock.sendall(sub_msg.encode())
+                p_sock.sendall(auth_msg.encode())
+            except Exception:
+                continue
+            buf = ""
+            while self.running:
+                now = time.time()
+                if now - t0 >= 1.5:
+                    with self.hash_lock:
+                        cur_h = self.total_hashes
+                    kh = ((cur_h - last_hashes) / (now - t0)) / 1000.0
+                    last_hashes = cur_h
+                    t0 = now
+                    self.current_khs = kh
+                    job = self.current_job
+                    self.ticket_ready = bool(job and job[1] == self.last_ticket_prevhash)
+                    self.prog = 1.0 if self.ticket_ready else min(0.95, (cur_h % 2_000_000) / 2_000_000.0)
+                    self.save_stats()
+                try:
+                    raw = p_sock.recv(4096).decode("utf-8", errors="ignore")
+                    if not raw:
+                        break
+                    buf += raw
+                except socket.timeout:
+                    continue
+                except Exception:
+                    break
+                while "\n" in buf:
+                    line, buf = buf.split("\n", 1)
+                    if not line.strip():
+                        continue
+                    try:
+                        msg = json.loads(line)
+                    except Exception:
+                        continue
+                    if msg.get("id") == 1 and msg.get("result"):
+                        self.en1, self.en2_size = msg["result"][1], msg["result"][2]
+                    elif msg.get("method") == "mining.notify":
+                        self.current_job = msg["params"]
+                        self.job_version += 1
+                        if self.current_job[1] != self.last_ticket_prevhash:
+                            self.log_text = "Новый блок BTC! Чип вычисляет сигнатуру..."
+                            self.prog = 0.08
+                            self.save_stats()
+            try:
+                p_sock.close()
+            except Exception:
+                pass
+
+    def _on_share_found(self, prevhash, header, win_nonce, btc_target, job_id, en2, ntime):
+        h = dsha(header)[::-1]
+        is_btc_block = int.from_bytes(h, "big") <= btc_target
+        send_ticket = False
+        with self.hash_lock:
+            self.shares_found += 1
+            if is_btc_block:
+                self.btc_blocks_found += 1
+                self.log_text = "БЛОК BITCOIN ДОБЫТ! Сигнатура принята пулом!"
+            if prevhash != self.last_ticket_prevhash:
+                self.last_ticket_prevhash = prevhash
+                send_ticket = True
+        if is_btc_block and self.pool_sock:
+            try:
+                n_hex = struct.pack("<I", win_nonce).hex()
+                sub = json.dumps({
+                    "id": 4,
+                    "method": "mining.submit",
+                    "params": [self.wallet, job_id, en2, ntime, n_hex]
+                }) + "\n"
+                self.pool_sock.sendall(sub.encode())
+            except Exception:
+                pass
+        if send_ticket:
+            ok, ans = self.p2p.submit_share(self.wallet, header.hex(), broadcast=True)
+            with self.hash_lock:
+                if ok:
+                    self.tickets_sent += 1
+                self.log_text = f"Чип подписал билет ({ans})"
+                self.prog = 1.0
+                self.ticket_ready = True
+        self.save_stats()
+
+    def hash_worker_loop(self, tid):
+        local_ver = -1
+        prefix = b""
+        btc_target = 0
+        job_id = prevhash = en2 = ntime = ""
+        nonce = tid * 500_000_000
+        found_c = ctypes.c_uint32(0)
+        while self.running:
+            job = self.current_job
+            if not job or not self.en1:
+                time.sleep(0.05)
+                continue
+            if self.job_version != local_ver:
+                local_ver = self.job_version
+                job_id, prevhash, cb1, cb2, branches, ver, nbits, ntime, _ = job
+                btc_target = nbits_to_target(nbits)
+                en2 = f"{random.randint(0, 0xffffffff):08x}"[:self.en2_size * 2].ljust(self.en2_size * 2, "0")
+                merkle = dsha(bytes.fromhex(cb1 + self.en1 + en2 + cb2))
+                for b in branches:
+                    merkle = dsha(merkle + bytes.fromhex(b))
+                prefix = bytes.fromhex(ver)[::-1] + swap32_hex(prevhash) + merkle + bytes.fromhex(ntime)[::-1] + bytes.fromhex(nbits)[::-1]
+                nonce = tid * 500_000_000
+            if self.c_miner:
+                batch = 1000000
+                found_c.value = 0
+                step = self.c_miner.mine_batch(prefix, nonce, batch, ctypes.byref(found_c))
+                if step > 0:
+                    win_nonce = found_c.value
+                    header = prefix + struct.pack("<I", win_nonce)
+                    self._on_share_found(prevhash, header, win_nonce, btc_target, job_id, en2, ntime)
+                    nonce = (win_nonce + 1) & 0xffffffff
+                    with self.hash_lock:
+                        self.total_hashes += step
+                else:
+                    nonce = (nonce + batch) & 0xffffffff
+                    with self.hash_lock:
+                        self.total_hashes += batch
+                time.sleep(0.0001)
+            else:
+                for _ in range(15000):
+                    if not self.running or self.job_version != local_ver:
+                        break
+                    nonce = (nonce + 1) & 0xffffffff
+                    header = prefix + struct.pack("<I", nonce)
+                    h = dsha(header)[::-1]
+                    if h[0] == 0 and h[1] == 0 and h[2] < 16:
+                        self._on_share_found(prevhash, header, nonce, btc_target, job_id, en2, ntime)
+                with self.hash_lock:
+                    self.total_hashes += 15000
+                time.sleep(0.001)
