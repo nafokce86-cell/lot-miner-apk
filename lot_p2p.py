@@ -17,9 +17,13 @@ TOP_WINNER_COOLDOWN_BLOCKS = 4
 DECIMALS = 10**18
 MAX_SUPPLY = 21_000_000 * DECIMALS
 UDP_BEACON_PORT = 8546
-PC_SEED_URL = "http://" + "192.168.1.3:8545"
-SEED_PEERS = [PC_SEED_URL]
+
+SEED_PEERS = [
+    "http://" + "192.168.1.3:8545",
+]
+
 dsha = lambda b: hashlib.sha256(hashlib.sha256(b).digest()).digest()
+
 
 def get_local_ip():
     try:
@@ -30,6 +34,7 @@ def get_local_ip():
         return ip
     except Exception:
         return "127.0.0.1"
+
 
 class MobileP2PNode:
     def __init__(self, data_dir="."):
@@ -50,6 +55,7 @@ class MobileP2PNode:
         self.used_headers = set()
         self.peers = set(SEED_PEERS)
         self.active_peers = set()
+        self.last_api_check = 0.0
         self.load_peers()
         self.load_state()
 
@@ -68,7 +74,7 @@ class MobileP2PNode:
         with self.lock:
             try:
                 with open(self.peers_file, "w", encoding="utf-8") as f:
-                    json.dump(list(self.peers)[:100], f, ensure_ascii=False)
+                    json.dump(list(self.peers)[:200], f, ensure_ascii=False)
             except Exception:
                 pass
 
@@ -81,7 +87,7 @@ class MobileP2PNode:
         if ":" not in url.split("//", 1)[1]:
             url += ":8545"
         my_url = f"http://{get_local_ip()}:8545"
-        if url == my_url or "127.0.0.1" in url or "localhost" in url:
+        if url == my_url or "127.0.0.1" in url or "localhost" in url or "0.0.0.0" in url:
             return False
         with self.lock:
             if url not in self.peers:
@@ -139,11 +145,21 @@ class MobileP2PNode:
             return False
         with self.lock:
             remote_h = int(data.get("lot_height", 0))
-            if remote_h > self.lot_height or (remote_h == self.lot_height and len(data.get("current_pot", {})) > len(self.current_pot)):
+            remote_btc = int(data.get("last_btc_height", 0))
+            better_chain = remote_h > self.lot_height
+            same_chain_more_pot = (
+                remote_h == self.lot_height
+                and len(data.get("current_pot", {})) > len(self.current_pot)
+            )
+            newer_btc_tip = (
+                remote_h == self.lot_height
+                and remote_btc > self.last_btc_height
+            )
+            if better_chain or same_chain_more_pot or newer_btc_tip:
                 self.unissued_pool = int(data["unissued_pool"])
                 self.total_burned = int(data["total_burned"])
                 self.lot_height = remote_h
-                self.last_btc_height = data["last_btc_height"]
+                self.last_btc_height = remote_btc
                 self.last_btc_hash = data["last_btc_hash"]
                 self.last_lot_hash = data["last_lot_hash"]
                 self.lottery_started = data["lottery_started"]
@@ -202,14 +218,20 @@ class MobileP2PNode:
         return self.accounts[btc_address]
 
     def fetch_latest_btc_block(self):
-        try:
-            base = "https://mempool.space" + "/api/blocks/tip/"
-            h = int(urllib.request.urlopen(base + "height", timeout=5).read().decode().strip())
-            bh = urllib.request.urlopen(base + "hash", timeout=5).read().decode().strip()
-            return h, bh
-        except Exception:
-            with self.lock:
-                return self.last_btc_height, self.last_btc_hash
+        endpoints = [
+            "https://mempool.space" + "/api/blocks/tip/",
+            "https://blockstream.info" + "/api/blocks/tip/",
+        ]
+        for base in endpoints:
+            try:
+                h = int(urllib.request.urlopen(base + "height", timeout=5).read().decode().strip())
+                bh = urllib.request.urlopen(base + "hash", timeout=5).read().decode().strip()
+                if h > 0 and len(bh) == 64:
+                    return h, bh
+            except Exception:
+                continue
+        with self.lock:
+            return self.last_btc_height, self.last_btc_hash
 
     def submit_share(self, btc_address: str, header_hex: str, broadcast: bool = True) -> tuple[bool, str]:
         btc_address = str(btc_address).strip()
@@ -227,22 +249,21 @@ class MobileP2PNode:
         if not (pow_hash[0] == 0 and pow_hash[1] == 0 and pow_hash[2] < 16):
             return False, "Отказ: не выполнена сложность SHA-256"
 
-        btc_height, _ = self.fetch_latest_btc_block()
         with self.lock:
+            btc_height = self.last_btc_height
             if header_hex in self.used_headers:
                 return False, "Эта шара уже использована"
-            if self.last_btc_height == 0 and btc_height > 0:
-                self.last_btc_height = btc_height
             acc = self.get_account(btc_address, btc_height)
-            if btc_height < acc["cooldown_until_btc"]:
+            if btc_height > 0 and btc_height < acc["cooldown_until_btc"]:
                 return False, f"Отдых (осталось блоков BTC: {acc['cooldown_until_btc'] - btc_height})"
             if btc_address in self.current_pot:
                 return False, "Билет уже в кубышке"
 
             self.used_headers.add(header_hex)
             share_hash = hashlib.sha256(hashlib.sha256(header_bytes + btc_address.encode()).digest()).hexdigest()
-            acc["share_history"].append(btc_height)
-            acc["share_history"] = [h for h in acc["share_history"] if btc_height - h <= 1008]
+            if btc_height > 0:
+                acc["share_history"].append(btc_height)
+                acc["share_history"] = [h for h in acc["share_history"] if btc_height - h <= 1008]
 
             if (btc_height - acc["first_seen_btc"]) < WARMUP_BLOCKS or len(acc["share_history"]) < MIN_SHARES_7D:
                 self.save_state()
@@ -258,6 +279,8 @@ class MobileP2PNode:
 
     def close_pot(self, btc_height: int, btc_hash: str):
         with self.lock:
+            if btc_height <= self.last_btc_height:
+                return
             self.lot_height += 1
             self.last_btc_height = btc_height
             self.last_btc_hash = btc_hash
@@ -323,6 +346,7 @@ class MobileP2PNode:
             self.current_pot.clear()
             self.save_state()
 
+
 def broadcast_gossip(p2p_node, payload: dict):
     my_url = f"http://{get_local_ip()}:8545"
     payload["sender_peer"] = my_url
@@ -331,8 +355,8 @@ def broadcast_gossip(p2p_node, payload: dict):
 
     def _send():
         with p2p_node.lock:
-            targets = [p for p in p2p_node.peers if p != my_url]
-        for peer in targets:
+            targets = list(p2p_node.active_peers) if p2p_node.active_peers else [p for p in p2p_node.peers if p != my_url]
+        for peer in targets[:25]:
             try:
                 req = urllib.request.Request(peer + "/p2p/gossip", data=data, headers={"Content-Type": "application/json"})
                 urllib.request.urlopen(req, timeout=2.5)
@@ -340,6 +364,7 @@ def broadcast_gossip(p2p_node, payload: dict):
                 pass
 
     threading.Thread(target=_send, daemon=True).start()
+
 
 def start_mobile_p2p_server(p2p_node, port=8545):
     class MobileP2PHandler(BaseHTTPRequestHandler):
@@ -363,8 +388,11 @@ def start_mobile_p2p_server(p2p_node, port=8545):
             elif self.path.startswith("/api/state"):
                 with p2p_node.lock:
                     self._send_json(200, {
-                        "lot_height": p2p_node.lot_height, "btc_height": p2p_node.last_btc_height,
+                        "lot_height": p2p_node.lot_height,
+                        "btc_height": p2p_node.last_btc_height,
                         "peers_count": len(p2p_node.active_peers),
+                        "pot_count": len(p2p_node.current_pot),
+                        "recent_tickets": p2p_node.recent_tickets[:10],
                         "accounts": {k: {"balance": str(v["balance"])} for k, v in p2p_node.accounts.items()}
                     })
             else:
@@ -442,15 +470,18 @@ def start_mobile_p2p_server(p2p_node, port=8545):
             with p2p_node.lock:
                 p2p_node.active_peers = alive
 
-            btc_h, btc_hash = p2p_node.fetch_latest_btc_block()
-            with p2p_node.lock:
-                last_h = p2p_node.last_btc_height
-                if btc_h > 0 and last_h == 0:
-                    p2p_node.last_btc_height = btc_h
-                    p2p_node.last_btc_hash = btc_hash
-            if btc_h > last_h and last_h > 0:
-                p2p_node.close_pot(btc_h, btc_hash)
-            time.sleep(10)
+            now = time.time()
+            if now - p2p_node.last_api_check >= 15.0:
+                p2p_node.last_api_check = now
+                btc_h, btc_hash = p2p_node.fetch_latest_btc_block()
+                with p2p_node.lock:
+                    last_h = p2p_node.last_btc_height
+                    if btc_h > 0 and last_h == 0:
+                        p2p_node.last_btc_height = btc_h
+                        p2p_node.last_btc_hash = btc_hash
+                if btc_h > last_h and last_h > 0:
+                    p2p_node.close_pot(btc_h, btc_hash)
+            time.sleep(8)
 
     def _delayed_start():
         time.sleep(1.5)
