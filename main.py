@@ -254,7 +254,6 @@ class CryptoChipWidget(Widget):
                 self.pwr_timer = 0.0
                 self.pwr_pulses.append({"lane": random.choice([-1, 1]), "prog": 0.0})
 
-
         self.canvas.before.clear()
         with self.canvas.before:
             for side in range(4):
@@ -487,7 +486,7 @@ class LOTMinerApp(App):
         row1 = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(40), spacing=dp(4))
         row2 = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(38), spacing=dp(4))
         self.mod_speed = MetricModule("МОЩНОСТЬ ЧИПА", "0.0 kH/s", val_color=(1.0, 0.72, 0.22, 1), led=(0.45, 0.50, 0.58, 0.8), size_hint_x=0.40)
-        self.mod_shares = MetricModule("ШАРЫ SHA-256", "0", val_color=(0.90, 0.94, 0.98, 1), led=(0.35, 0.65, 0.95, 0.9), size_hint_x=0.30)
+        self.mod_shares = MetricModule("ШАРЫ BTC ПУЛА", "0", val_color=(0.90, 0.94, 0.98, 1), led=(0.35, 0.65, 0.95, 0.9), size_hint_x=0.30)
         self.mod_tickets = MetricModule("БИЛЕТЫ LOT", "0", val_color=(0.99, 0.74, 0.24, 1), led=(0.98, 0.62, 0.14, 0.9), size_hint_x=0.30)
         row1.add_widget(self.mod_speed)
         row1.add_widget(self.mod_shares)
@@ -778,13 +777,13 @@ class LOTMinerApp(App):
                 self.mod_speed.val_lbl.text = f"{kh / 1000.0:.2f} MH/s" if kh >= 1000.0 else f"{kh:.1f} kH/s"
             else:
                 self.mod_speed.val_lbl.text = "0.0 kH/s"
-            new_shares = int(st.get("shares_found", 0))
+            pool_shares = int(st.get("pool_shares_sent", 0))
             prev_sh = getattr(self, "_prev_srv_shares", 0)
-            if new_shares > prev_sh and prev_sh > 0:
+            if pool_shares > prev_sh and prev_sh > 0:
                 self.chip_widget.trigger_share_wave()
-            self._prev_srv_shares = new_shares
+            self._prev_srv_shares = pool_shares
             self.mod_tickets.val_lbl.text = str(st.get("tickets_sent", 0))
-            self.mod_shares.val_lbl.text = str(new_shares)
+            self.mod_shares.val_lbl.text = str(pool_shares)
             pool_name = str(st.get("active_pool", "OFFLINE")).split(":")[0]
             blocks_cnt = int(st.get("btc_blocks_found", 0))
             self.mod_blocks.val_lbl.text = f"{pool_name} ({blocks_cnt})" if srv_run else f"OFFLINE ({blocks_cnt})"
