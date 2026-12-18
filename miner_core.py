@@ -10,11 +10,9 @@ import time
 from lot_p2p import MobileP2PNode, start_mobile_p2p_server
 
 POOLS = [
-    ("public-pool.io", 3333),
     ("public-pool.io", 21496),
     ("pool.nerdminers.org", 3333),
     ("stratum.sololuck.io", 3335),
-    ("solo.atlaspool.io", 3333),
     ("solo.ckpool.org", 3333),
 ]
 
@@ -124,7 +122,7 @@ def format_diff(val: float) -> str:
     return f"{val:.1f}"
 
 class MinerEngine:
-    def __init__(self, data_dir=None, client_tag="LOT_Chip_BG/3.7"):
+    def __init__(self, data_dir=None, client_tag="NerdMinerV2/LOT-3.8"):
         self.data_dir = data_dir or get_android_data_dir()
         os.makedirs(self.data_dir, exist_ok=True)
         self.client_tag = client_tag
@@ -133,6 +131,7 @@ class MinerEngine:
         self.cmd_file = os.path.join(self.data_dir, "lot_miner_cmd.json")
         self.running = False
         self.wallet = ""
+        self.worker_name = ""
         self.active_cores = 4
         self.effective_cores = 4
         self.thermal_mode = "ECO"
@@ -155,8 +154,8 @@ class MinerEngine:
         self.sock_lock = threading.Lock()
         self.current_job = None
         self.job_version = 0
-        self.pool_difficulty = 512.0
-        self.pool_target = diff_to_target(512.0)
+        self.pool_difficulty = 1.0
+        self.pool_target = diff_to_target(1.0)
         self.en1 = ""
         self.en2_size = 4
         self.pool_sock = None
@@ -276,7 +275,8 @@ class MinerEngine:
     def start_mining(self, wallet, cores=4, thermal_mode="ECO"):
         if self.running:
             return
-        self.wallet = wallet
+        self.wallet = wallet.strip()
+        self.worker_name = self.wallet if "." in self.wallet else f"{self.wallet}.android"
         self.active_cores = cores
         self.thermal_mode = "FARM" if str(thermal_mode).upper() == "FARM" else "ECO"
         self.update_thermal_guard()
@@ -351,6 +351,8 @@ class MinerEngine:
             with self.sock_lock:
                 self.pool_sock = p_sock
             self.active_pool = pool_endpoint
+            self.pool_difficulty = 1.0
+            self.pool_target = diff_to_target(1.0)
             eng = "ARMv8 Crypto" if self.c_miner else "Python"
             self.log_text = f"Подключен: {pool_endpoint} | {eng}"
             self.prog = 0.05
@@ -358,7 +360,7 @@ class MinerEngine:
 
             if not self._send_pool_json({"id": 1, "method": "mining.subscribe", "params": [self.client_tag]}):
                 continue
-            if not self._send_pool_json({"id": 2, "method": "mining.authorize", "params": [self.wallet, "x"]}):
+            if not self._send_pool_json({"id": 2, "method": "mining.authorize", "params": [self.worker_name, "x"]}):
                 continue
 
             buf = ""
@@ -418,7 +420,7 @@ class MinerEngine:
                                 self.pool_difficulty = new_diff
                                 self.pool_target = diff_to_target(new_diff)
                                 if self.thermal_state == "OK":
-                                    self.log_text = f"{pool_endpoint} | сложность: {int(new_diff)}"
+                                    self.log_text = f"{pool_endpoint} | сложность: {format_diff(new_diff)}"
                     elif method == "mining.notify":
                         self.current_job = msg["params"]
                         self.job_version += 1
@@ -472,8 +474,9 @@ class MinerEngine:
             self._send_pool_json({
                 "id": 4,
                 "method": "mining.submit",
-                "params": [self.wallet, job_id, en2, ntime, n_hex]
+                "params": [self.worker_name, job_id, en2, ntime, n_hex]
             })
+            self.save_stats()
 
         if send_ticket:
             ok, ans = self.p2p.submit_share(self.wallet, header.hex(), broadcast=True)
@@ -484,7 +487,7 @@ class MinerEngine:
                     self.log_text = f"Чип подписал билет ({ans})"
                 self.prog = 1.0
                 self.ticket_ready = True
-        self.save_stats()
+            self.save_stats()
 
     def _build_work_prefix(self, job, tid):
         job_id, prevhash, cb1, cb2, branches, ver, nbits, ntime, _ = job
