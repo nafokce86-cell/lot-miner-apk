@@ -5,6 +5,7 @@ import socket
 import threading
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CONSENSUS_VERSION = 1
@@ -14,6 +15,7 @@ WARMUP_BLOCKS = 0 if TEST_MODE else 288
 MIN_SHARES_7D = 1 if TEST_MODE else 144
 COOLDOWN_BLOCKS = 3
 TOP_WINNER_COOLDOWN_BLOCKS = 4
+MAX_LUCK_MULTIPLIER = 3.0
 DECIMALS = 10**18
 MAX_SUPPLY = 21_000_000 * DECIMALS
 UDP_BEACON_PORT = 8546
@@ -100,7 +102,10 @@ class MobileP2PNode:
         try:
             unissued = int(data["unissued_pool"])
             burned = int(data["total_burned"])
-            if unissued < 0 or burned < 0 or unissued > MAX_SUPPLY:
+            lot_h = int(data.get("lot_height", 0))
+            if unissued < 0 or burned < 0 or unissued > MAX_SUPPLY or lot_h < 0:
+                return False
+            if lot_h > 0 and len(str(data.get("last_lot_hash", ""))) != 64:
                 return False
             accs = data.get("accounts", {})
             total_acc = 0
@@ -108,10 +113,11 @@ class MobileP2PNode:
                 if not (addr.startswith("1") or addr.startswith("3") or addr.startswith("bc1")):
                     return False
                 bal = int(info.get("balance", "0"))
-                if bal < 0:
+                luck = float(info.get("luck_multiplier", 1.0))
+                if bal < 0 or luck < 0.0001 or luck > MAX_LUCK_MULTIPLIER:
                     return False
                 total_acc += bal
-            if total_acc + unissued != MAX_SUPPLY:
+            if total_acc + unissued + burned != MAX_SUPPLY:
                 return False
             for addr, sh in data.get("current_pot", {}).items():
                 if addr not in accs or not isinstance(sh, str) or len(sh) != 64:
@@ -146,6 +152,11 @@ class MobileP2PNode:
         with self.lock:
             remote_h = int(data.get("lot_height", 0))
             remote_btc = int(data.get("last_btc_height", 0))
+            if self.last_btc_height > 0 and remote_btc > 0:
+                if remote_btc < self.last_btc_height and remote_h >= self.lot_height:
+                    return False
+                if (remote_h - self.lot_height) > (remote_btc - self.last_btc_height + 2):
+                    return False
             better_chain = remote_h > self.lot_height
             same_chain_more_pot = (
                 remote_h == self.lot_height
@@ -219,8 +230,8 @@ class MobileP2PNode:
 
     def fetch_latest_btc_block(self):
         endpoints = [
-            "https://mempool.space" + "/api/blocks/tip/",
-            "https://blockstream.info" + "/api/blocks/tip/",
+            "https://" + "mempool.space" + "/api/blocks/tip/",
+            "https://" + "blockstream.info" + "/api/blocks/tip/",
         ]
         for base in endpoints:
             try:
@@ -339,13 +350,12 @@ class MobileP2PNode:
                     acc["luck_multiplier"] = max(0.0001, round(acc["luck_multiplier"] * 0.5, 4))
                     acc["cooldown_until_btc"] = btc_height + cd
                 else:
-                    acc["luck_multiplier"] = round(acc["luck_multiplier"] + 0.15, 4)
+                    acc["luck_multiplier"] = min(MAX_LUCK_MULTIPLIER, round(acc["luck_multiplier"] + 0.15, 4))
 
             merkle = hashlib.sha256("".join(sorted(self.current_pot.values())).encode()).hexdigest()
             self.last_lot_hash = hashlib.sha256(f"{self.last_lot_hash}:{btc_hash}:{merkle}".encode()).hexdigest()
             self.current_pot.clear()
             self.save_state()
-
 
 def broadcast_gossip(p2p_node, payload: dict):
     my_url = f"http://{get_local_ip()}:8545"
@@ -353,18 +363,20 @@ def broadcast_gossip(p2p_node, payload: dict):
     payload["consensus_version"] = CONSENSUS_VERSION
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
+    def _send_one(peer):
+        try:
+            req = urllib.request.Request(peer + "/p2p/gossip", data=data, headers={"Content-Type": "application/json"})
+            urllib.request.urlopen(req, timeout=2.5)
+        except Exception:
+            pass
+
     def _send():
         with p2p_node.lock:
             targets = list(p2p_node.active_peers) if p2p_node.active_peers else [p for p in p2p_node.peers if p != my_url]
-        for peer in targets[:25]:
-            try:
-                req = urllib.request.Request(peer + "/p2p/gossip", data=data, headers={"Content-Type": "application/json"})
-                urllib.request.urlopen(req, timeout=2.5)
-            except Exception:
-                pass
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            pool.map(_send_one, targets[:25])
 
     threading.Thread(target=_send, daemon=True).start()
-
 
 def start_mobile_p2p_server(p2p_node, port=8545):
     class MobileP2PHandler(BaseHTTPRequestHandler):
@@ -425,6 +437,17 @@ def start_mobile_p2p_server(p2p_node, port=8545):
         except Exception:
             pass
 
+    def _poll_peer(peer):
+        try:
+            raw = urllib.request.urlopen(peer + "/p2p/state", timeout=2.5).read().decode("utf-8")
+            st = json.loads(raw)
+            p2p_node.import_full_state(st)
+            for extra in st.get("peers", []):
+                p2p_node.add_peer(extra)
+            return peer
+        except Exception:
+            return None
+
     def udp_and_sync():
         try:
             rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -453,19 +476,14 @@ def start_mobile_p2p_server(p2p_node, port=8545):
                     except Exception:
                         break
 
-            alive = set()
             with p2p_node.lock:
                 targets = [p for p in p2p_node.peers if p != my_url]
-            for peer in targets:
-                try:
-                    raw = urllib.request.urlopen(peer + "/p2p/state", timeout=2.5).read().decode("utf-8")
-                    st = json.loads(raw)
-                    alive.add(peer)
-                    p2p_node.import_full_state(st)
-                    for extra in st.get("peers", []):
-                        p2p_node.add_peer(extra)
-                except Exception:
-                    pass
+            alive = set()
+            if targets:
+                with ThreadPoolExecutor(max_workers=10) as pool:
+                    for res in pool.map(_poll_peer, targets[:40]):
+                        if res:
+                            alive.add(res)
 
             with p2p_node.lock:
                 p2p_node.active_peers = alive
