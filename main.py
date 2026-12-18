@@ -1,11 +1,7 @@
-import ctypes
-import hashlib
 import json
 import math
 import os
 import random
-import socket
-import struct
 import threading
 import time
 
@@ -24,45 +20,10 @@ from kivy.uix.popup import Popup
 from kivy.uix.textinput import TextInput
 from kivy.uix.widget import Widget
 
-from lot_p2p import MobileP2PNode, start_mobile_p2p_server, broadcast_gossip, get_local_ip
+from lot_p2p import get_local_ip
 
-Window.clearcolor = (0.025, 0.020, 0.018, 1)
+Window.clearcolor = (0.020, 0.015, 0.012, 1)
 Window.softinput_mode = "below_target"
-
-POOLS = [("public-pool.io", 21496), ("solo.ckpool.org", 3333)]
-dsha = lambda b: hashlib.sha256(hashlib.sha256(b).digest()).digest()
-
-
-def load_c_miner():
-    try:
-        from jnius import autoclass
-        PythonActivity = autoclass("org.kivy.android.PythonActivity")
-        lib_dir = PythonActivity.mActivity.getApplicationInfo().nativeLibraryDir
-        so_path = os.path.join(lib_dir, "libfast_miner.so")
-        lib = ctypes.CDLL(so_path)
-        lib.mine_batch.argtypes = [
-            ctypes.c_char_p,
-            ctypes.c_uint32,
-            ctypes.c_uint32,
-            ctypes.POINTER(ctypes.c_uint32),
-        ]
-        lib.mine_batch.restype = ctypes.c_uint32
-        return lib
-    except Exception:
-        return None
-
-
-C_MINER = load_c_miner()
-
-
-def swap32_hex(h: str) -> bytes:
-    b = bytes.fromhex(h)
-    return b"".join(b[i:i+4][::-1] for i in range(0, len(b), 4))
-
-
-def nbits_to_target(nbits_hex: str) -> int:
-    b = bytes.fromhex(nbits_hex)
-    return int.from_bytes(b[1:], "big") * (1 << (8 * (b[0] - 3)))
 
 
 def set_android_background_mode(enable: bool):
@@ -130,56 +91,81 @@ def set_android_background_mode(enable: bool):
         pass
 
 
-def draw_btc_emblem(cx, cy, radius, lw=2.2):
-    Line(circle=(cx, cy, radius), width=lw)
-    x_stem = cx - radius * 0.14
-    y_top = cy + radius * 0.44
-    y_bot = cy - radius * 0.44
-    tick = radius * 0.20
-    dx = radius * 0.14
-    Line(points=[x_stem - dx, y_top + tick, x_stem - dx, y_top], width=lw)
-    Line(points=[x_stem + dx, y_top + tick, x_stem + dx, y_top], width=lw)
-    Line(points=[x_stem - dx, y_bot, x_stem - dx, y_bot - tick], width=lw)
-    Line(points=[x_stem + dx, y_bot, x_stem + dx, y_bot - tick], width=lw)
-    Line(points=[x_stem - radius * 0.24, y_top, x_stem + radius * 0.22, y_top], width=lw)
-    Line(points=[x_stem - radius * 0.24, y_bot, x_stem + radius * 0.25, y_bot], width=lw)
-    Line(points=[x_stem - radius * 0.16, y_top, x_stem - radius * 0.16, y_bot], width=lw)
-    Line(points=[x_stem - radius * 0.16, cy + radius * 0.02, x_stem + radius * 0.20, cy + radius * 0.02], width=lw * 0.9)
-    Line(ellipse=(x_stem + radius * 0.02, cy + radius * 0.02, radius * 0.34, radius * 0.42, -90, 90), width=lw)
-    Line(ellipse=(x_stem + radius * 0.02, y_bot, radius * 0.38, radius * 0.46, -90, 90), width=lw)
+def _draw_btc_glyph_strokes(cx, cy, r, lw):
+    x_left = cx - r * 0.25
+    x_bar = cx - r * 0.14
+    y_top = cy + r * 0.44
+    y_bot = cy - r * 0.44
+    y_mid = cy + r * 0.03
+    tick = r * 0.18
+    t1_x = cx - r * 0.07
+    t2_x = cx + r * 0.11
+
+    Line(points=[t1_x, y_top + tick, t1_x, y_top], width=lw, cap="square")
+    Line(points=[t2_x, y_top + tick, t2_x, y_top], width=lw, cap="square")
+    Line(points=[t1_x, y_bot, t1_x, y_bot - tick], width=lw, cap="square")
+    Line(points=[t2_x, y_bot, t2_x, y_bot - tick], width=lw, cap="square")
+
+    Line(points=[x_left, y_top, cx + r * 0.14, y_top], width=lw, cap="square")
+    Line(points=[x_left, y_bot, cx + r * 0.18, y_bot], width=lw, cap="square")
+    Line(points=[x_bar, y_top, x_bar, y_bot], width=lw * 1.15, cap="square")
+    Line(points=[x_bar, y_mid, cx + r * 0.16, y_mid], width=lw, cap="square")
+
+    top_h = y_top - y_mid
+    bot_h = y_mid - y_bot
+    Line(ellipse=(cx - r * 0.02, y_mid, r * 0.34, top_h, -90, 90), width=lw)
+    Line(ellipse=(cx - r * 0.02, y_bot, r * 0.40, bot_h, -90, 90), width=lw)
 
 
-class RealisticBitcoinSunWidget(Widget):
+def draw_glowing_btc_emblem(cx, cy, radius, pulse=0.5, is_coupon=False):
+    if is_coupon:
+        Color(1.0, 0.96, 0.88, 0.95)
+        _draw_btc_glyph_strokes(cx, cy, radius, lw=max(1.1, radius * 0.15))
+        return
+
+    base_lw = max(2.8, radius * 0.145)
+    glow_boost = 0.85 + 0.30 * pulse
+    for mult, alpha in ((3.4, 0.08), (2.4, 0.16), (1.65, 0.30)):
+        Color(1.0, 0.44, 0.04, alpha * glow_boost)
+        _draw_btc_glyph_strokes(cx, cy, radius, lw=base_lw * mult)
+
+    Color(1.0, 0.60, 0.10, 0.98)
+    _draw_btc_glyph_strokes(cx, cy, radius, lw=base_lw)
+
+    Color(1.0, 0.84, 0.35, 0.95)
+    _draw_btc_glyph_strokes(cx, cy, radius, lw=base_lw * 0.42)
+
+class BlackHoleBitcoinWidget(Widget):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.active = False
         self.paused = False
         self.t = 0.0
-        self.flares = [
-            {"ang": i * (math.tau / 14.0), "spd": random.uniform(0.8, 1.6), "ph": random.uniform(0, math.tau), "sz": random.uniform(0.8, 1.35)}
-            for i in range(14)
+        self.vortex = [
+            {
+                "ang": i * (math.tau / 16.0),
+                "spd": random.uniform(1.1, 2.2),
+                "ph": random.uniform(0, math.tau),
+                "sz": random.uniform(0.85, 1.35),
+            }
+            for i in range(16)
         ]
         self.coupons = []
         self.spawn_timer = 0.0
         Clock.schedule_interval(self._step, 1.0 / 30.0)
 
     def _spawn_coupon(self, cx, cy, w, h):
-        side = random.randint(0, 3)
-        if side == 0:
-            sx, sy = random.uniform(0, w), h + dp(24)
-        elif side == 1:
-            sx, sy = random.uniform(0, w), -dp(24)
-        elif side == 2:
-            sx, sy = -dp(30), random.uniform(h * 0.15, h * 0.85)
-        else:
-            sx, sy = w + dp(30), random.uniform(h * 0.15, h * 0.85)
+        ang = random.uniform(0, math.tau)
+        dist = max(w, h) * 0.56
         lbl = Label(text="LOT", bold=True, font_size="10sp", color=(1, 1, 1, 1))
         self.add_widget(lbl)
         self.coupons.append({
-            "sx": sx, "sy": sy, "prog": 0.0,
-            "speed": random.uniform(0.32, 0.55) if self.active else random.uniform(0.20, 0.34),
-            "arc": random.uniform(-dp(24), dp(24)),
-            "tilt": random.uniform(-18, 18),
+            "ang": ang,
+            "dist0": dist,
+            "prog": 0.0,
+            "speed": random.uniform(0.30, 0.48) if self.active else random.uniform(0.18, 0.30),
+            "spin_dir": random.choice([-1.0, 1.0]),
+            "swirl": random.uniform(2.6, 4.2),
             "lbl": lbl,
         })
 
@@ -189,45 +175,50 @@ class RealisticBitcoinSunWidget(Widget):
         self.t += dt
         w = self.width if self.width > 10 else Window.width
         h = self.height if self.height > 10 else Window.height
-        cx, cy = self.center_x, self.center_y - dp(12)
-        pulse = 0.5 + 0.5 * math.sin(self.t * (2.6 if self.active else 1.3))
+        cx, cy = self.center_x, self.center_y - dp(10)
+        pulse = 0.5 + 0.5 * math.sin(self.t * (2.8 if self.active else 1.4))
 
         self.spawn_timer += dt
-        interval = 0.55 if self.active else 1.25
-        if self.spawn_timer >= interval and len(self.coupons) < 10:
+        interval = 0.50 if self.active else 1.20
+        if self.spawn_timer >= interval and len(self.coupons) < 12:
             self.spawn_timer = 0.0
             self._spawn_coupon(cx, cy, w, h)
 
         self.canvas.before.clear()
         with self.canvas.before:
-            sun_r = dp(46) + dp(2.0) * pulse
-            boost = 1.22 if self.active else 0.88
+            bh_r = dp(52) + dp(1.8) * pulse
+            boost = 1.25 if self.active else 0.85
 
-            for step_i in range(9, 0, -1):
-                k = 1.0 + step_i * 0.24
-                a = (0.014 * (10 - step_i)) * boost
-                Color(0.98, 0.46 + step_i * 0.015, 0.05, a)
-                Ellipse(pos=(cx - sun_r * k, cy - sun_r * k), size=(sun_r * 2 * k, sun_r * 2 * k))
+            for step_i in range(10, 0, -1):
+                k = 1.0 + step_i * 0.22
+                a = (0.015 * (11 - step_i)) * boost
+                Color(0.98, 0.42 + step_i * 0.014, 0.04, a)
+                Ellipse(pos=(cx - bh_r * k, cy - bh_r * k), size=(bh_r * 2 * k, bh_r * 2 * k))
 
-            for fl in self.flares:
-                ang = fl["ang"] + math.sin(self.t * 0.35 + fl["ph"]) * 0.14
+            spin_spd = 1.4 if self.active else 0.45
+            for fl in self.vortex:
+                ang = fl["ang"] + self.t * spin_spd + math.sin(self.t * 0.5 + fl["ph"]) * 0.2
                 wave = 0.5 + 0.5 * math.sin(self.t * fl["spd"] + fl["ph"])
-                dist = sun_r * (0.94 + 0.22 * wave * fl["sz"] * (1.25 if self.active else 0.85))
-                fr = sun_r * (0.28 + 0.14 * wave)
+                dist = bh_r * (1.02 + 0.24 * wave * fl["sz"] * (1.2 if self.active else 0.8))
+                fr = bh_r * (0.24 + 0.12 * wave)
                 fx = cx + math.cos(ang) * dist
                 fy = cy + math.sin(ang) * dist
-                Color(0.99, 0.52, 0.06, (0.16 + 0.14 * wave) * boost)
+                Color(1.0, 0.50, 0.05, (0.18 + 0.16 * wave) * boost)
                 Ellipse(pos=(fx - fr, fy - fr), size=(fr * 2, fr * 2))
 
-            Color(0.96, 0.48, 0.05, 1.0)
-            Ellipse(pos=(cx - sun_r, cy - sun_r), size=(sun_r * 2, sun_r * 2))
-            Color(0.99, 0.64, 0.10, 0.92)
-            Ellipse(pos=(cx - sun_r * 0.88, cy - sun_r * 0.88), size=(sun_r * 1.76, sun_r * 1.76))
-            Color(1.0, 0.78, 0.22, 0.65)
-            Ellipse(pos=(cx - sun_r * 0.72, cy - sun_r * 0.72), size=(sun_r * 1.44, sun_r * 1.44))
+            Color(1.0, 0.58, 0.10, 0.85 * boost)
+            Line(circle=(cx, cy, bh_r * 1.06), width=2.2)
+            Color(1.0, 0.78, 0.28, 0.65 * boost)
+            Line(circle=(cx, cy, bh_r * 1.01), width=1.2)
 
-            Color(1.0, 0.97, 0.88, 0.96)
-            draw_btc_emblem(cx, cy, sun_r * 0.52, lw=2.8)
+            Color(0.015, 0.012, 0.010, 1.0)
+            Ellipse(pos=(cx - bh_r, cy - bh_r), size=(bh_r * 2, bh_r * 2))
+            Color(0.06, 0.045, 0.035, 0.65)
+            Ellipse(pos=(cx - bh_r * 0.84, cy - bh_r * 0.84), size=(bh_r * 1.68, bh_r * 1.68))
+            Color(0.01, 0.008, 0.006, 0.98)
+            Ellipse(pos=(cx - bh_r * 0.72, cy - bh_r * 0.72), size=(bh_r * 1.44, bh_r * 1.44))
+
+            draw_glowing_btc_emblem(cx, cy, bh_r * 0.56, pulse=pulse, is_coupon=False)
 
             alive = []
             for cp in self.coupons:
@@ -237,33 +228,38 @@ class RealisticBitcoinSunWidget(Widget):
                     self.remove_widget(cp["lbl"])
                     continue
                 alive.append(cp)
-                mx = cp["sx"] * (1.0 - tp) + cx * tp
-                my = cp["sy"] * (1.0 - tp) + cy * tp + math.sin(tp * math.pi) * cp["arc"]
-                sc = 1.0 - 0.58 * tp
+
+                ease_in = tp * tp
+                cur_dist = cp["dist0"] * (1.0 - ease_in)
+                cur_ang = cp["ang"] + cp["spin_dir"] * cp["swirl"] * ease_in
+                mx = cx + math.cos(cur_ang) * cur_dist
+                my = cy + math.sin(cur_ang) * cur_dist
+
+                sc = max(0.12, 1.0 - 0.85 * ease_in)
                 cw, ch = dp(64) * sc, dp(28) * sc
-                alpha = min(1.0, tp * 4.5) * (1.0 - max(0.0, (tp - 0.80) / 0.20))
+                alpha = min(1.0, tp * 4.5) * (1.0 - max(0.0, (tp - 0.82) / 0.18))
+                rot_deg = math.degrees(cur_ang) + 90.0 * cp["spin_dir"]
 
                 PushMatrix()
                 Translate(mx, my, 0)
-                Rotate(angle=cp["tilt"] * (1.0 - tp), axis=(0, 0, 1))
-                Color(0.98, 0.56, 0.08, alpha * 0.30)
+                Rotate(angle=rot_deg, axis=(0, 0, 1))
+                Color(0.98, 0.52, 0.06, alpha * 0.32)
                 RoundedRectangle(pos=(-cw * 0.56, -ch * 0.60), size=(cw * 1.12, ch * 1.20), radius=[dp(7) * sc])
-                Color(0.94, 0.50, 0.06, alpha)
+                Color(0.94, 0.48, 0.05, alpha)
                 RoundedRectangle(pos=(-cw * 0.5, -ch * 0.5), size=(cw, ch), radius=[dp(5) * sc])
-                Color(1.0, 0.85, 0.55, alpha * 0.75)
+                Color(1.0, 0.85, 0.55, alpha * 0.78)
                 Line(rounded_rectangle=(-cw * 0.44, -ch * 0.40, cw * 0.88, ch * 0.80, dp(3) * sc), width=0.9)
-                Color(0.03, 0.02, 0.02, alpha)
+                Color(0.02, 0.015, 0.012, alpha)
                 notch_r = ch * 0.16
                 Ellipse(pos=(-cw * 0.5 - notch_r, -notch_r), size=(notch_r * 2, notch_r * 2))
                 Ellipse(pos=(cw * 0.5 - notch_r, -notch_r), size=(notch_r * 2, notch_r * 2))
                 Color(1.0, 0.90, 0.65, alpha * 0.8)
                 Line(points=[cw * 0.18, -ch * 0.34, cw * 0.18, ch * 0.34], width=0.9)
-                Color(1.0, 0.96, 0.88, alpha)
-                draw_btc_emblem(-cw * 0.24, 0, ch * 0.30, lw=max(1.0, 1.3 * sc))
+                draw_glowing_btc_emblem(-cw * 0.24, 0, ch * 0.32, is_coupon=True)
                 PopMatrix()
 
-                cp["lbl"].center = (mx + cw * 0.01, my)
-                cp["lbl"].font_size = f"{max(6.0, 10.5 * sc):.1f}sp"
+                cp["lbl"].center = (mx, my)
+                cp["lbl"].font_size = f"{max(5.0, 10.5 * sc):.1f}sp"
                 cp["lbl"].color = (1.0, 0.97, 0.90, alpha)
             self.coupons = alive
 
@@ -338,8 +334,8 @@ class SunActionButton(ButtonBehavior, CardBox):
         self.add_widget(dot_box)
 
         txt_col = BoxLayout(orientation="vertical", spacing=dp(1))
-        self.main_lbl = Label(text="ЗАЖЕЧЬ СОЛНЦЕ BITCOIN", bold=True, font_size="13.5sp", color=(0.99, 0.68, 0.18, 1), halign="left", valign="bottom")
-        self.sub_lbl = Label(text="Сбор купонов в P2P-кубышку + соло-блок BTC", font_size="10.5sp", color=(0.78, 0.75, 0.72, 1), halign="left", valign="top")
+        self.main_lbl = Label(text="ЗАЖЕЧЬ ЧЁРНУЮ ДЫРУ BTC", bold=True, font_size="13sp", color=(0.99, 0.68, 0.18, 1), halign="left", valign="bottom")
+        self.sub_lbl = Label(text="Фоновый майнинг 24/7 + засасывание купонов LOT", font_size="10sp", color=(0.78, 0.75, 0.72, 1), halign="left", valign="top")
         self.main_lbl.bind(size=self.main_lbl.setter("text_size"))
         self.sub_lbl.bind(size=self.sub_lbl.setter("text_size"))
         txt_col.add_widget(self.main_lbl)
@@ -354,46 +350,37 @@ class SunActionButton(ButtonBehavior, CardBox):
         if active:
             self.set_colors((0.08, 0.24, 0.17, 0.98), (0.18, 0.68, 0.42, 0.95), (0.20, 0.88, 0.52, 0.09))
             self._dot_c.rgba = (0.25, 0.90, 0.55, 1)
-            self.main_lbl.text = "СОЛНЦЕ В СЕТИ BITCOIN"
+            self.main_lbl.text = "ЧЁРНАЯ ДЫРА В СЕТИ BTC"
             self.main_lbl.color = (0.30, 0.92, 0.58, 1)
             self.state_lbl.text = "В игре"
             self.state_lbl.color = (0.30, 0.92, 0.58, 1)
         else:
             self.set_colors((0.24, 0.14, 0.06, 0.98), (0.96, 0.54, 0.08, 0.95), (0.98, 0.56, 0.08, 0.08))
             self._dot_c.rgba = (0.98, 0.58, 0.10, 1)
-            self.main_lbl.text = "ЗАЖЕЧЬ СОЛНЦЕ BITCOIN"
+            self.main_lbl.text = "ЗАЖЕЧЬ ЧЁРНУЮ ДЫРУ BTC"
             self.main_lbl.color = (0.99, 0.68, 0.18, 1)
             self.state_lbl.text = "Пуск"
             self.state_lbl.color = (0.99, 0.68, 0.18, 1)
 
 
-
 class LOTMinerApp(App):
     def build(self):
         self.running = False
-        self.tickets_sent = 0
-        self.shares_found = 0
-        self.btc_blocks_found = 0
-        self.won_lot = 0
-        self.total_hashes = 0
-        self.hash_lock = threading.Lock()
-        self.current_job = None
-        self.job_version = 0
-        self.en1 = ""
-        self.en2_size = 4
-        self.pool_sock = None
-        self.last_ticket_prevhash = ""
         self.core_choices = [1, 4, 8]
         self.active_cores = 4
         os.makedirs(self.user_data_dir, exist_ok=True)
         self.cfg_file = os.path.join(self.user_data_dir, "lot_cfg.json")
+        self.stats_file = os.path.join(self.user_data_dir, "lot_miner_stats.json")
+        self.cmd_file = os.path.join(self.user_data_dir, "lot_miner_cmd.json")
 
-        self.p2p = MobileP2PNode(data_dir=self.user_data_dir)
-        start_mobile_p2p_server(self.p2p, port=8545)
+        saved_cfg = self.load_cfg()
+        self.active_cores = int(saved_cfg.get("cores", 4))
+        if self.active_cores not in self.core_choices:
+            self.active_cores = 4
 
         root = FloatLayout()
-        self.solar_widget = RealisticBitcoinSunWidget()
-        root.add_widget(self.solar_widget)
+        self.bh_widget = BlackHoleBitcoinWidget()
+        root.add_widget(self.bh_widget)
 
         screen = BoxLayout(orientation="vertical", padding=[dp(12), dp(10), dp(12), dp(10)], spacing=dp(6))
 
@@ -435,19 +422,23 @@ class LOTMinerApp(App):
         addr_cap = Label(text="BTC-адрес:", font_size="11sp", color=(0.88, 0.84, 0.78, 1), halign="left", valign="middle")
         addr_cap.bind(size=addr_cap.setter("text_size"))
 
-        self.core_btn = Button(text="Ядра: 4", font_size="10sp", bold=True, color=(0.99, 0.74, 0.24, 1), background_normal="", background_color=(0.24, 0.16, 0.07, 0.95), size_hint_x=None, width=dp(66))
+        self.core_btn = Button(text=f"Ядра: {self.active_cores}", font_size="10sp", bold=True, color=(0.99, 0.74, 0.24, 1), background_normal="", background_color=(0.24, 0.16, 0.07, 0.95), size_hint_x=None, width=dp(64))
         self.core_btn.bind(on_press=self.cycle_cores)
 
-        self.node_btn = Button(text="P2P: 1 [+]", font_size="10sp", bold=True, color=(0.25, 0.92, 0.58, 1), background_normal="", background_color=(0.07, 0.22, 0.17, 0.95), size_hint_x=None, width=dp(82))
+        self.node_btn = Button(text="P2P: 1 [+]", font_size="10sp", bold=True, color=(0.25, 0.92, 0.58, 1), background_normal="", background_color=(0.07, 0.22, 0.17, 0.95), size_hint_x=None, width=dp(78))
         self.node_btn.bind(on_press=self.open_p2p_popup)
+
+        self.exit_btn = Button(text="Выйти", font_size="10sp", bold=True, color=(1.0, 0.55, 0.50, 1), background_normal="", background_color=(0.30, 0.10, 0.09, 0.95), size_hint_x=None, width=dp(54))
+        self.exit_btn.bind(on_press=self.full_exit)
 
         cap_row.add_widget(addr_cap)
         cap_row.add_widget(self.core_btn)
         cap_row.add_widget(self.node_btn)
+        cap_row.add_widget(self.exit_btn)
         wallet_card.add_widget(cap_row)
 
         self.addr_input = TextInput(
-            text=self.load_wallet(), hint_text="Вставьте BTC-адрес (1... или bc1...)", multiline=False, font_size="13sp",
+            text=saved_cfg.get("wallet", ""), hint_text="Вставьте BTC-адрес (1... или bc1...)", multiline=False, font_size="13sp",
             background_normal="", background_active="", background_disabled_normal="",
             background_color=(0.045, 0.038, 0.032, 0.96), foreground_color=(0.98, 0.95, 0.90, 1),
             disabled_foreground_color=(0.84, 0.80, 0.74, 1), hint_text_color=(0.52, 0.48, 0.42, 1),
@@ -464,34 +455,60 @@ class LOTMinerApp(App):
         self.prog_bar = RoundProgress()
         screen.add_widget(self.prog_bar)
 
-        engine_tag = "ARMv8 Crypto" if C_MINER else "Python"
         log_box = CardBox(bg=(0.05, 0.04, 0.035, 0.92), border=(0.30, 0.20, 0.12, 0.78), radius=10, padding=dp(7), size_hint_y=None, height=dp(44))
-        self.log_lbl = Label(text=f"[{time.strftime('%H:%M:%S')}] Движок: {engine_tag} ({self.active_cores} яд.). Нажмите Пуск.", font_size="11sp", color=(0.88, 0.85, 0.80, 1), halign="left", valign="middle")
+        self.log_lbl = Label(text=f"[{time.strftime('%H:%M:%S')}] Фоновый движок готов. Нажмите Пуск.", font_size="11sp", color=(0.88, 0.85, 0.80, 1), halign="left", valign="middle")
         self.log_lbl.bind(size=self.log_lbl.setter("text_size"))
         log_box.add_widget(self.log_lbl)
         screen.add_widget(log_box)
 
         root.add_widget(screen)
-        threading.Thread(target=self.sync_loop, daemon=True).start()
+        set_android_background_mode(True)
+        Clock.schedule_interval(self.poll_service_stats, 1.0)
+        self.poll_service_stats(0)
         return root
 
+
+    def send_service_cmd(self, payload: dict):
+        try:
+            payload["ts"] = time.time()
+            tmp = self.cmd_file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False)
+            os.replace(tmp, self.cmd_file)
+        except Exception:
+            pass
+
+    def load_cfg(self):
+        try:
+            if os.path.exists(self.cfg_file):
+                with open(self.cfg_file, "r", encoding="utf-8") as f:
+                    return json.load(f)
+        except Exception:
+            pass
+        return {}
+
+    def save_cfg(self, wallet, auto_run):
+        try:
+            with open(self.cfg_file, "w", encoding="utf-8") as f:
+                json.dump({"wallet": wallet, "cores": self.active_cores, "auto_run": auto_run}, f)
+        except Exception:
+            pass
 
     def cycle_cores(self, _instance):
         idx = (self.core_choices.index(self.active_cores) + 1) % len(self.core_choices)
         self.active_cores = self.core_choices[idx]
         self.core_btn.text = f"Ядра: {self.active_cores}"
-        self.ui_update(log_text=f"Выбрано потоков/ядер: {self.active_cores}")
+        self.save_cfg(self.addr_input.text.strip(), self.running)
+        self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] Выбрано ядер: {self.active_cores}"
 
     def open_p2p_popup(self, _instance):
         box = BoxLayout(orientation="vertical", padding=dp(12), spacing=dp(8))
         my_addr = f"{get_local_ip()}:8545"
-        with self.p2p.lock:
-            alive_cnt = len(self.p2p.active_peers)
-            known_cnt = len(self.p2p.peers)
-            lot_h = self.p2p.lot_height
+        lot_h = getattr(self, "_last_lot_h", 0)
+        peers_cnt = getattr(self, "_last_peers_cnt", 0)
 
         info = Label(
-            text=f"Ваш P2P-узел: {my_addr} | Блок LOT: #{lot_h}\nАктивных узлов: {alive_cnt} (в базе: {known_cnt})\nДобавьте IP телефона друга или узла:",
+            text=f"Ваш P2P-узел: {my_addr} | Блок LOT: #{lot_h}\nАктивных узлов-соседей: {peers_cnt}\nДобавьте IP телефона друга или узла:",
             font_size="12sp", halign="left", valign="middle", size_hint_y=None, height=dp(58)
         )
         info.bind(size=info.setter("text_size"))
@@ -511,287 +528,103 @@ class LOTMinerApp(App):
 
         def _copy(_):
             Clipboard.copy(my_addr)
-            self.ui_update(log_text=f"Адрес узла {my_addr} скопирован!")
+            self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] Адрес {my_addr} скопирован!"
             pop.dismiss()
 
         def _add(_):
             val = peer_in.text.strip()
-            if self.p2p.add_peer(val):
-                self.ui_update(log_text=f"Добавлен новый узел P2P: {val}")
+            if val:
+                self.send_service_cmd({"action": "add_peer", "peer": val})
+                self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] Узел передан в фон: {val}"
             pop.dismiss()
 
         btn_copy.bind(on_press=_copy)
         btn_add.bind(on_press=_add)
         pop.open()
 
-    def on_pause(self):
-        self.solar_widget.paused = True
-        return True
-
-    def on_resume(self):
-        self.solar_widget.paused = False
-
-    def on_stop(self):
-        self.running = False
-        self.solar_widget.active = False
-        set_android_background_mode(False)
-
-    def sync_loop(self):
-        while True:
-            self.fetch_lot_stats()
-            time.sleep(8)
-
-    def fetch_lot_stats(self):
-        addr = self.addr_input.text.strip() if hasattr(self, "addr_input") else self.load_wallet()
-        with self.p2p.lock:
-            peers_cnt = len(self.p2p.active_peers)
-            acc = self.p2p.accounts.get(addr)
-            val = round(int(acc.get("balance", "0")) / (10**18), 4) if acc else 0
-
-        self.won_lot = val
-        self.ui_update(won=val)
-        Clock.schedule_once(lambda _: setattr(self.node_btn, "text", f"P2P: {peers_cnt + 1} [+]"), 0)
-
-        if self.running and addr:
-            khs_txt = self.speed_pill.text.split()[0] if hasattr(self, "speed_pill") else "0"
-            try:
-                khs_val = float(khs_txt)
-            except Exception:
-                khs_val = 0.0
-            broadcast_gossip(self.p2p, {"type": "ping", "addr": addr, "khs": khs_val, "device": "Android P2P"})
-
-    def load_wallet(self):
-        try:
-            if os.path.exists(self.cfg_file):
-                with open(self.cfg_file, "r", encoding="utf-8") as f:
-                    return json.load(f).get("wallet", "")
-        except Exception:
-            pass
-        return ""
-
-    def save_wallet(self, addr):
-        try:
-            os.makedirs(self.user_data_dir, exist_ok=True)
-            with open(self.cfg_file, "w", encoding="utf-8") as f:
-                json.dump({"wallet": addr}, f)
-        except Exception:
-            pass
-
-    def ui_update(self, speed_text=None, log_text=None, tickets=None, shares=None, blocks=None, prog=None, prog_col=None, won=None):
-        def _upd(_dt):
-            if speed_text is not None:
-                self.speed_pill.text = speed_text
-            if log_text is not None:
-                self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] {log_text}"
-            if tickets is not None:
-                self.tickets_lbl.text = f"Билетов: {tickets}"
-            if shares is not None:
-                self.shares_lbl.text = f"Шар: {shares}"
-            if blocks is not None:
-                self.blocks_lbl.text = f"Блоков BTC: {blocks}"
-            if won is not None:
-                self.won_lbl.text = f"Баланс: {won} LOT"
-            if prog is not None:
-                self.prog_bar.set_progress(prog, prog_col)
-        Clock.schedule_once(_upd, 0)
-
     def toggle_mining(self, _instance):
         if not self.running:
             addr = self.addr_input.text.strip()
             if not (addr.startswith("1") or addr.startswith("3") or addr.startswith("bc1")) or len(addr) < 26:
-                self.ui_update(log_text="Ошибка: введите корректный BTC-адрес!")
+                self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] Ошибка: введите корректный BTC-адрес!"
                 return
-            self.save_wallet(addr)
+            self.save_cfg(addr, True)
+            set_android_background_mode(True)
+            self.send_service_cmd({"action": "start", "wallet": addr, "cores": self.active_cores})
             self.running = True
-            self.solar_widget.active = True
+            self.bh_widget.active = True
             self.addr_input.disabled = True
             self.core_btn.disabled = True
             self.pilot_btn.set_active(True)
-            set_android_background_mode(True)
-            threading.Thread(target=self.fetch_lot_stats, daemon=True).start()
-            threading.Thread(target=self.pool_reader_loop, args=(addr,), daemon=True).start()
-            for tid in range(self.active_cores):
-                threading.Thread(target=self.hash_worker_loop, args=(addr, tid), daemon=True).start()
         else:
+            addr = self.addr_input.text.strip()
+            self.save_cfg(addr, False)
+            self.send_service_cmd({"action": "stop"})
             self.running = False
-            self.solar_widget.active = False
+            self.bh_widget.active = False
             self.addr_input.disabled = False
             self.core_btn.disabled = False
             self.pilot_btn.set_active(False)
-            set_android_background_mode(False)
-            if self.pool_sock:
-                try:
-                    self.pool_sock.close()
-                except Exception:
-                    pass
-            self.ui_update(speed_text="0.0 kH/s", log_text="Солнце остановлено.", prog=0.0)
+            self.speed_pill.text = "0.0 kH/s"
+            self.prog_bar.set_progress(0.0)
 
-    def connect_pool(self):
-        for host, port in POOLS:
-            try:
-                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                s.settimeout(8)
-                s.connect((host, port))
-                s.settimeout(0.25)
-                return s, host
-            except Exception:
-                continue
-        return None, ""
+    def full_exit(self, _instance):
+        self.save_cfg(self.addr_input.text.strip(), False)
+        self.send_service_cmd({"action": "exit"})
+        set_android_background_mode(False)
+        App.get_running_app().stop()
 
-    def pool_reader_loop(self, wallet):
-        t0 = time.time()
-        last_hashes = 0
-        while self.running:
-            p_sock, host = self.connect_pool()
-            if not p_sock:
-                self.ui_update(speed_text="Нет сети", log_text="Пул BTC недоступен, повтор через 15 сек...")
-                for _ in range(15):
-                    if not self.running:
-                        return
-                    time.sleep(1)
-                continue
+    def poll_service_stats(self, _dt):
+        try:
+            if not os.path.exists(self.stats_file):
+                return
+            with open(self.stats_file, "r", encoding="utf-8") as f:
+                st = json.load(f)
 
-            self.pool_sock = p_sock
-            eng = "ARMv8 Crypto" if C_MINER else "Python"
-            self.ui_update(log_text=f"{host} | {eng} ({self.active_cores} яд.)...", prog=0.05, prog_col=(0.98, 0.60, 0.12, 0.95))
-            try:
-                p_sock.sendall(b'{"id":1,"method":"mining.subscribe","params":["LOT_Solar_HW/2.0"]}\n')
-                p_sock.sendall(f'{{"id":2,"method":"mining.authorize","params":["{wallet}","x"]}}\n'.encode())
-            except Exception:
-                continue
+            srv_run = bool(st.get("running", False))
+            if srv_run != self.running:
+                self.running = srv_run
+                self.bh_widget.active = srv_run
+                self.addr_input.disabled = srv_run
+                self.core_btn.disabled = srv_run
+                self.pilot_btn.set_active(srv_run)
+                if srv_run and st.get("wallet") and not self.addr_input.text.strip():
+                    self.addr_input.text = st["wallet"]
 
-            buf = ""
-            while self.running:
-                now = time.time()
-                if now - t0 >= 1.5:
-                    with self.hash_lock:
-                        cur_h = self.total_hashes
-                    kh = ((cur_h - last_hashes) / (now - t0)) / 1000.0
-                    last_hashes = cur_h
-                    t0 = now
-                    job = self.current_job
-                    ticket_ready = bool(job and job[1] == self.last_ticket_prevhash)
-                    spd = f"{kh/1000.0:.2f} MH/s" if kh >= 1000.0 else f"{kh:.1f} kH/s"
-                    self.ui_update(
-                        speed_text=spd,
-                        prog=1.0 if ticket_ready else min(0.95, (cur_h % 2_000_000) / 2_000_000.0),
-                        prog_col=(0.25, 0.92, 0.58, 0.95) if ticket_ready else (0.98, 0.60, 0.12, 0.95),
-                    )
-                try:
-                    raw = p_sock.recv(4096).decode("utf-8", errors="ignore")
-                    if not raw:
-                        break
-                    buf += raw
-                except socket.timeout:
-                    continue
-                except Exception:
-                    break
-
-                while "\n" in buf:
-                    line, buf = buf.split("\n", 1)
-                    if not line.strip():
-                        continue
-                    try:
-                        msg = json.loads(line)
-                    except Exception:
-                        continue
-                    if msg.get("id") == 1 and msg.get("result"):
-                        self.en1, self.en2_size = msg["result"][1], msg["result"][2]
-                    elif msg.get("method") == "mining.notify":
-                        self.current_job = msg["params"]
-                        self.job_version += 1
-                        if self.current_job[1] != self.last_ticket_prevhash:
-                            self.ui_update(log_text="Новый блок BTC! Купоны летят к Солнцу...", prog=0.08, prog_col=(0.98, 0.60, 0.12, 0.95))
-            try:
-                p_sock.close()
-            except Exception:
-                pass
-
-    def hash_worker_loop(self, wallet, tid):
-        local_ver = -1
-        prefix = b""
-        btc_target = 0
-        job_id = prevhash = en2 = ntime = ""
-        nonce = tid * 500_000_000
-        found_c = ctypes.c_uint32(0)
-
-        while self.running:
-            job = self.current_job
-            if not job or not self.en1:
-                time.sleep(0.05)
-                continue
-
-            if self.job_version != local_ver:
-                local_ver = self.job_version
-                job_id, prevhash, cb1, cb2, branches, ver, nbits, ntime, _ = job
-                btc_target = nbits_to_target(nbits)
-                en2 = f"{random.randint(0, 0xffffffff):08x}"[:self.en2_size * 2].ljust(self.en2_size * 2, "0")
-                merkle = dsha(bytes.fromhex(cb1 + self.en1 + en2 + cb2))
-                for b in branches:
-                    merkle = dsha(merkle + bytes.fromhex(b))
-                prefix = bytes.fromhex(ver)[::-1] + swap32_hex(prevhash) + merkle + bytes.fromhex(ntime)[::-1] + bytes.fromhex(nbits)[::-1]
-                nonce = tid * 500_000_000
-
-            if C_MINER:
-                batch = 1000000
-                found_c.value = 0
-                step = C_MINER.mine_batch(prefix, nonce, batch, ctypes.byref(found_c))
-                if step > 0:
-                    win_nonce = found_c.value
-                    header = prefix + struct.pack("<I", win_nonce)
-                    h = dsha(header)[::-1]
-                    self.shares_found += 1
-                    if int.from_bytes(h, "big") <= btc_target and self.pool_sock:
-                        try:
-                            n_hex = struct.pack("<I", win_nonce).hex()
-                            sub = json.dumps({"id": 4, "method": "mining.submit", "params": [wallet, job_id, en2, ntime, n_hex]}) + "\n"
-                            self.pool_sock.sendall(sub.encode())
-                            self.btc_blocks_found += 1
-                            self.ui_update(blocks=self.btc_blocks_found, log_text="ДЖЕКПОТ! Найден соло-блок Bitcoin!")
-                        except Exception:
-                            pass
-                    if prevhash != self.last_ticket_prevhash:
-                        self.last_ticket_prevhash = prevhash
-                        ok, ans = self.p2p.submit_share(wallet, header.hex(), broadcast=True)
-                        if ok:
-                            self.tickets_sent += 1
-                        threading.Thread(target=self.fetch_lot_stats, daemon=True).start()
-                        self.ui_update(
-                            tickets=self.tickets_sent, shares=self.shares_found,
-                            log_text=f"Купон у Солнца ({ans}).",
-                            prog=1.0, prog_col=(0.25, 0.92, 0.58, 0.95),
-                        )
-                    else:
-                        self.ui_update(shares=self.shares_found)
-                    nonce = (win_nonce + 1) & 0xffffffff
-                    with self.hash_lock:
-                        self.total_hashes += step
-                else:
-                    nonce = (nonce + batch) & 0xffffffff
-                    with self.hash_lock:
-                        self.total_hashes += batch
-                time.sleep(0.0001)
+            kh = float(st.get("khs", 0.0))
+            if srv_run:
+                self.speed_pill.text = f"{kh/1000.0:.2f} MH/s" if kh >= 1000.0 else f"{kh:.1f} kH/s"
             else:
-                for _ in range(15000):
-                    if not self.running or self.job_version != local_ver:
-                        break
-                    nonce = (nonce + 1) & 0xffffffff
-                    header = prefix + struct.pack("<I", nonce)
-                    h = dsha(header)[::-1]
-                    if h[0] == 0 and h[1] == 0 and h[2] < 16:
-                        self.shares_found += 1
-                        if prevhash != self.last_ticket_prevhash:
-                            self.last_ticket_prevhash = prevhash
-                            ok, ans = self.p2p.submit_share(wallet, header.hex(), broadcast=True)
-                            if ok:
-                                self.tickets_sent += 1
-                            threading.Thread(target=self.fetch_lot_stats, daemon=True).start()
-                            self.ui_update(tickets=self.tickets_sent, shares=self.shares_found, log_text=f"Купон у Солнца ({ans}).", prog=1.0, prog_col=(0.25, 0.92, 0.58, 0.95))
-                        else:
-                            self.ui_update(shares=self.shares_found)
-                with self.hash_lock:
-                    self.total_hashes += 15000
-                time.sleep(0.001)
+                self.speed_pill.text = "0.0 kH/s"
+
+            self.tickets_lbl.text = f"Билетов: {st.get('tickets_sent', 0)}"
+            self.shares_lbl.text = f"Шар: {st.get('shares_found', 0)}"
+            self.blocks_lbl.text = f"Блоков BTC: {st.get('btc_blocks_found', 0)}"
+            self.won_lbl.text = f"Баланс: {st.get('won_lot', 0)} LOT"
+
+            peers_cnt = int(st.get("peers_cnt", 0))
+            self._last_peers_cnt = peers_cnt
+            self._last_lot_h = int(st.get("lot_height", 0))
+            self.node_btn.text = f"P2P: {peers_cnt + 1} [+]"
+
+            t_ready = bool(st.get("ticket_ready", False))
+            col = (0.25, 0.92, 0.58, 0.95) if t_ready else (0.98, 0.60, 0.12, 0.95)
+            self.prog_bar.set_progress(float(st.get("prog", 0.0)), col)
+
+            log_msg = st.get("log_text", "")
+            if log_msg:
+                self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] {log_msg}"
+        except Exception:
+            pass
+
+    def on_pause(self):
+        self.bh_widget.paused = True
+        return True
+
+    def on_resume(self):
+        self.bh_widget.paused = False
+        self.poll_service_stats(0)
+
 
 if __name__ == "__main__":
     LOTMinerApp().run()
