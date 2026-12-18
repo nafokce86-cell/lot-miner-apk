@@ -69,7 +69,7 @@ def nbits_to_target(nbits_hex: str) -> int:
     return int.from_bytes(b[1:], "big") * (1 << (8 * (b[0] - 3)))
 
 class MinerEngine:
-    def __init__(self, data_dir=None, client_tag="LOT_Chip_BG/3.2"):
+    def __init__(self, data_dir=None, client_tag="LOT_Chip_BG/3.3"):
         self.data_dir = data_dir or get_android_data_dir()
         os.makedirs(self.data_dir, exist_ok=True)
         self.client_tag = client_tag
@@ -114,10 +114,17 @@ class MinerEngine:
     def save_stats(self):
         try:
             with self.p2p.lock:
-                peers_cnt = len(self.p2p.active_peers)
+                peers_list = sorted(list(self.p2p.active_peers))
+                peers_cnt = len(peers_list)
                 lot_h = self.p2p.lot_height
+                pot_cnt = len(self.p2p.current_pot)
+                in_pot = self.wallet in self.p2p.current_pot
                 acc = self.p2p.accounts.get(self.wallet)
                 won_lot = round(int(acc.get("balance", "0")) / (10**18), 4) if acc else 0
+                luck = float(acc.get("luck_multiplier", 1.0)) if acc else 1.0
+                cd_until = int(acc.get("cooldown_until_btc", 0)) if acc else 0
+                btc_h = int(self.p2p.last_btc_height)
+                recent_tk = list(self.p2p.recent_tickets[:8])
             with self.hash_lock:
                 data = {
                     "running": self.running,
@@ -128,7 +135,13 @@ class MinerEngine:
                     "shares_found": self.shares_found,
                     "btc_blocks_found": self.btc_blocks_found,
                     "won_lot": won_lot,
+                    "luck": luck,
+                    "in_pot": in_pot,
+                    "pot_cnt": pot_cnt,
+                    "cd_left": max(0, cd_until - btc_h),
                     "peers_cnt": peers_cnt,
+                    "active_peers": peers_list[:15],
+                    "recent_tickets": recent_tk,
                     "lot_height": lot_h,
                     "log_text": self.log_text,
                     "prog": self.prog,
