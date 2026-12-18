@@ -17,6 +17,7 @@ from kivy.uix.button import Button
 from kivy.uix.floatlayout import FloatLayout
 from kivy.uix.label import Label
 from kivy.uix.popup import Popup
+from kivy.uix.scrollview import ScrollView
 from kivy.uix.textinput import TextInput
 from kivy.uix.widget import Widget
 
@@ -224,7 +225,6 @@ class CryptoChipWidget(Widget):
         k = (dist - d1) / max(1.0, d2)
         return x1 + (x2 - x1) * k, y1 + (y2 - y1) * k
 
-
     def _step(self, dt):
         if self.paused:
             return
@@ -253,6 +253,7 @@ class CryptoChipWidget(Widget):
             if self.pwr_timer >= 0.22 and len(self.pwr_pulses) < 12:
                 self.pwr_timer = 0.0
                 self.pwr_pulses.append({"lane": random.choice([-1, 1]), "prog": 0.0})
+
         self.canvas.before.clear()
         with self.canvas.before:
             for side in range(4):
@@ -299,7 +300,6 @@ class CryptoChipWidget(Widget):
                 Color(1.0, 0.86, 0.40, 0.98)
                 Ellipse(pos=(px - dp(3.6), py - dp(3.6)), size=(dp(7.2), dp(7.2)))
             self.pwr_pulses = alive_pwr
-
             alive = []
             for p in self.pulses:
                 p["prog"] += p["speed"] * dt
@@ -331,6 +331,7 @@ class CryptoChipWidget(Widget):
                     RoundedRectangle(pos=(px, py), size=(pw, ph), radius=[dp(3)])
                     Color(0.96, 0.66, 0.16, 1.0)
                     RoundedRectangle(pos=(px + dp(1), py + dp(1)), size=(pw - dp(2), ph - dp(2)), radius=[dp(2.5)])
+
             Color(0.015, 0.018, 0.024, 0.88)
             RoundedRectangle(pos=(cx - half - dp(2), cy - half - dp(5)), size=(half * 2 + dp(4), half * 2 + dp(4)), radius=[dp(18)])
             Color(0.16, 0.185, 0.22, 1.0)
@@ -468,6 +469,7 @@ class LOTMinerApp(App):
         self.stats_file = os.path.join(shared_dir, "lot_miner_stats.json")
         self.cmd_file = os.path.join(shared_dir, "lot_miner_cmd.json")
         self.fb_engine = None
+        self.last_srv_stats = {}
         saved_cfg = self.load_cfg()
         self.active_cores = int(saved_cfg.get("cores", 4))
         if self.active_cores not in self.core_choices:
@@ -493,6 +495,7 @@ class LOTMinerApp(App):
         rack.add_widget(row1)
         rack.add_widget(row2)
         screen.add_widget(rack)
+
         self.wallet_slot = InstrumentPanel(
             orientation="vertical", bg=(0.060, 0.070, 0.088, 0.96), border=(0.32, 0.36, 0.44, 0.90),
             led=(0.45, 0.50, 0.58, 0.8), radius=10, padding=[dp(9), dp(6)], spacing=dp(4), size_hint_y=None, height=dp(74)
@@ -587,136 +590,3 @@ class LOTMinerApp(App):
         self.chip_widget.active_cores = self.active_cores
         self.save_cfg(self.addr_input.text.strip(), self.running)
         self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] Конфигурация ядер: {self.active_cores}"
-
-    def open_p2p_popup(self, _instance):
-        box = BoxLayout(orientation="vertical", padding=dp(12), spacing=dp(8))
-        my_addr = f"{get_local_ip()}:8545"
-        lot_h = getattr(self, "_last_lot_h", 0)
-        peers_cnt = getattr(self, "_last_peers_cnt", 0)
-        info = Label(
-            text=f"Узел контроллера: {my_addr} | Блок LOT: #{lot_h}\nАктивных узлов в сети: {peers_cnt}\nПодключить внешний узел по IP:",
-            font_size="12sp", halign="left", valign="middle", size_hint_y=None, height=dp(58)
-        )
-        info.bind(size=info.setter("text_size"))
-        box.add_widget(info)
-        peer_in = TextInput(hint_text="Например: 192.168.1.15:8545", multiline=False, font_size="13sp", size_hint_y=None, height=dp(38))
-        box.add_widget(peer_in)
-        row = BoxLayout(orientation="horizontal", spacing=dp(8), size_hint_y=None, height=dp(40))
-        btn_copy = Button(text="Скопировать IP", font_size="11.5sp", background_color=(0.18, 0.36, 0.58, 1))
-        btn_add = Button(text="Подключить узел", font_size="11.5sp", background_color=(0.75, 0.42, 0.08, 1))
-        row.add_widget(btn_copy)
-        row.add_widget(btn_add)
-        box.add_widget(row)
-        pop = Popup(title="Сетевой шлюз P2P LOT", content=box, size_hint=(0.88, None), height=dp(215))
-
-        def _copy(_):
-            Clipboard.copy(my_addr)
-            self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] Адрес {my_addr} скопирован в буфер"
-            pop.dismiss()
-
-        def _add(_):
-            val = peer_in.text.strip()
-            if val:
-                self.send_service_cmd({"action": "add_peer", "peer": val})
-                if self.fb_engine:
-                    self.fb_engine.p2p.add_peer(val)
-                self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] Добавлен узел: {val}"
-            pop.dismiss()
-
-        btn_copy.bind(on_press=_copy)
-        btn_add.bind(on_press=_add)
-        pop.open()
-
-    def toggle_mining(self, _instance):
-        if not self.running:
-            addr = self.addr_input.text.strip()
-            if not (addr.startswith("1") or addr.startswith("3") or addr.startswith("bc1")) or len(addr) < 26:
-                self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] ОШИБКА: неверный формат BTC-адреса"
-                return
-            self.save_cfg(addr, True)
-            set_android_background_mode(True, ask_battery=True)
-            self.send_service_cmd({"action": "start", "wallet": addr, "cores": self.active_cores})
-            self._set_running_visuals(True)
-            self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] Питание подано. Запуск {self.active_cores} ядер..."
-            Clock.schedule_once(lambda _dt: self._verify_service_alive(addr), 3.0)
-        else:
-            addr = self.addr_input.text.strip()
-            self.save_cfg(addr, False)
-            self.send_service_cmd({"action": "stop"})
-            if self.fb_engine:
-                self.fb_engine.stop_mining()
-            self._set_running_visuals(False)
-            self.mod_speed.val_lbl.text = "0.0 kH/s"
-            self.prog_bar.set_progress(0.0)
-
-    def _verify_service_alive(self, wallet):
-        if not self.running:
-            return
-        try:
-            if os.path.exists(self.stats_file):
-                with open(self.stats_file, "r", encoding="utf-8") as f:
-                    st = json.load(f)
-                if st.get("running") and (time.time() - float(st.get("ts", 0))) < 5.0:
-                    return
-        except Exception:
-            pass
-        if self.fb_engine is None:
-            self.fb_engine = MinerEngine(data_dir=get_android_data_dir(), client_tag="LOT_Chip_HW/3.2")
-        self.fb_engine.start_mining(wallet, self.active_cores)
-
-    def full_exit(self, _instance):
-        self.save_cfg(self.addr_input.text.strip(), False)
-        self.send_service_cmd({"action": "exit"})
-        if self.fb_engine:
-            self.fb_engine.stop_mining()
-        set_android_background_mode(False)
-        App.get_running_app().stop()
-
-    def poll_service_stats(self, _dt):
-        try:
-            if not os.path.exists(self.stats_file):
-                return
-            with open(self.stats_file, "r", encoding="utf-8") as f:
-                st = json.load(f)
-            srv_run = bool(st.get("running", False))
-            if srv_run != self.running:
-                self._set_running_visuals(srv_run)
-                if srv_run and st.get("wallet") and not self.addr_input.text.strip():
-                    self.addr_input.text = st["wallet"]
-            kh = float(st.get("khs", 0.0))
-            if srv_run:
-                self.mod_speed.val_lbl.text = f"{kh / 1000.0:.2f} MH/s" if kh >= 1000.0 else f"{kh:.1f} kH/s"
-            else:
-                self.mod_speed.val_lbl.text = "0.0 kH/s"
-            new_shares = int(st.get("shares_found", 0))
-            prev_sh = getattr(self, "_prev_srv_shares", 0)
-            if new_shares > prev_sh and prev_sh > 0:
-                self.chip_widget.trigger_share_wave()
-            self._prev_srv_shares = new_shares
-            self.mod_tickets.val_lbl.text = str(st.get("tickets_sent", 0))
-            self.mod_shares.val_lbl.text = str(new_shares)
-            self.mod_blocks.val_lbl.text = str(st.get("btc_blocks_found", 0))
-            self.mod_won.val_lbl.text = f"{st.get('won_lot', 0)} LOT"
-            peers_cnt = int(st.get("peers_cnt", 0))
-            self._last_peers_cnt = peers_cnt
-            self._last_lot_h = int(st.get("lot_height", 0))
-            self.node_btn.text = f"P2P:{peers_cnt + 1} [+]"
-            t_ready = bool(st.get("ticket_ready", False))
-            col = (0.25, 0.94, 0.60, 0.95) if t_ready else (1.0, 0.62, 0.14, 0.98)
-            self.prog_bar.set_progress(float(st.get("prog", 0.0)), col)
-            log_msg = st.get("log_text", "")
-            if log_msg:
-                self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] {log_msg}"
-        except Exception:
-            pass
-
-    def on_pause(self):
-        self.chip_widget.paused = True
-        return True
-
-    def on_resume(self):
-        self.chip_widget.paused = False
-        self.poll_service_stats(0)
-
-if __name__ == "__main__":
-    LOTMinerApp().run()
