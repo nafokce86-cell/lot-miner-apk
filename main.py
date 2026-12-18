@@ -32,6 +32,7 @@ Window.softinput_mode = "below_target"
 POOLS = [("public-pool.io", 21496), ("solo.ckpool.org", 3333)]
 dsha = lambda b: hashlib.sha256(hashlib.sha256(b).digest()).digest()
 
+
 def load_c_miner():
     try:
         from jnius import autoclass
@@ -50,15 +51,19 @@ def load_c_miner():
     except Exception:
         return None
 
+
 C_MINER = load_c_miner()
+
 
 def swap32_hex(h: str) -> bytes:
     b = bytes.fromhex(h)
     return b"".join(b[i:i+4][::-1] for i in range(0, len(b), 4))
 
+
 def nbits_to_target(nbits_hex: str) -> int:
     b = bytes.fromhex(nbits_hex)
     return int.from_bytes(b[1:], "big") * (1 << (8 * (b[0] - 3)))
+
 
 def set_android_background_mode(enable: bool):
     try:
@@ -67,7 +72,6 @@ def set_android_background_mode(enable: bool):
         activity = PythonActivity.mActivity
         Context = autoclass("android.content.Context")
         PowerManager = autoclass("android.os.PowerManager")
-        WifiManager = autoclass("android.net.wifi.WifiManager")
         ServiceClass = autoclass("org.lotnetwork.lotminer.ServiceMinerservice")
 
         if enable:
@@ -102,20 +106,29 @@ def set_android_background_mode(enable: bool):
                 wlock.acquire()
                 set_android_background_mode.wifi_lock = wlock
 
+            if not hasattr(set_android_background_mode, "mcast_lock"):
+                wm = activity.getApplicationContext().getSystemService(Context.WIFI_SERVICE)
+                mlock = wm.createMulticastLock("LOTMiner::P2PMulticastLock")
+                mlock.setReferenceCounted(False)
+                mlock.acquire()
+                set_android_background_mode.mcast_lock = mlock
+
             ServiceClass.start(activity, "")
         else:
             try:
                 ServiceClass.stop(activity)
             except Exception:
                 pass
-            if hasattr(set_android_background_mode, "wl"):
-                set_android_background_mode.wl.release()
-                del set_android_background_mode.wl
-            if hasattr(set_android_background_mode, "wifi_lock"):
-                set_android_background_mode.wifi_lock.release()
-                del set_android_background_mode.wifi_lock
+            for attr in ("wl", "wifi_lock", "mcast_lock"):
+                if hasattr(set_android_background_mode, attr):
+                    try:
+                        getattr(set_android_background_mode, attr).release()
+                    except Exception:
+                        pass
+                    delattr(set_android_background_mode, attr)
     except Exception:
         pass
+
 
 def draw_btc_emblem(cx, cy, radius, lw=2.2):
     Line(circle=(cx, cy, radius), width=lw)
@@ -134,6 +147,7 @@ def draw_btc_emblem(cx, cy, radius, lw=2.2):
     Line(points=[x_stem - radius * 0.16, cy + radius * 0.02, x_stem + radius * 0.20, cy + radius * 0.02], width=lw * 0.9)
     Line(ellipse=(x_stem + radius * 0.02, cy + radius * 0.02, radius * 0.34, radius * 0.42, -90, 90), width=lw)
     Line(ellipse=(x_stem + radius * 0.02, y_bot, radius * 0.38, radius * 0.46, -90, 90), width=lw)
+
 
 class RealisticBitcoinSunWidget(Widget):
     def __init__(self, **kwargs):
@@ -284,6 +298,7 @@ class CardBox(BoxLayout):
         self._r_bg.size = self.size
         self._r_bd.rounded_rectangle = (self.x, self.y, self.width, self.height, self.rad)
 
+
 class RoundProgress(Widget):
     def __init__(self, **kwargs):
         super().__init__(size_hint_y=None, height=dp(4), **kwargs)
@@ -306,6 +321,7 @@ class RoundProgress(Widget):
         self._bg.size = self.size
         self._fg.pos = self.pos
         self._fg.size = (self.width * self.value, self.height)
+
 
 class SunActionButton(ButtonBehavior, CardBox):
     def __init__(self, **kwargs):
@@ -349,6 +365,8 @@ class SunActionButton(ButtonBehavior, CardBox):
             self.main_lbl.color = (0.99, 0.68, 0.18, 1)
             self.state_lbl.text = "Пуск"
             self.state_lbl.color = (0.99, 0.68, 0.18, 1)
+
+
 
 class LOTMinerApp(App):
     def build(self):
@@ -444,10 +462,9 @@ class LOTMinerApp(App):
         self.pilot_btn.bind(on_press=self.toggle_mining)
         screen.add_widget(self.pilot_btn)
         self.prog_bar = RoundProgress()
-
         screen.add_widget(self.prog_bar)
 
-        engine_tag = "C-ядро ARM" if C_MINER else "Python"
+        engine_tag = "ARMv8 Crypto" if C_MINER else "Python"
         log_box = CardBox(bg=(0.05, 0.04, 0.035, 0.92), border=(0.30, 0.20, 0.12, 0.78), radius=10, padding=dp(7), size_hint_y=None, height=dp(44))
         self.log_lbl = Label(text=f"[{time.strftime('%H:%M:%S')}] Движок: {engine_tag} ({self.active_cores} яд.). Нажмите Пуск.", font_size="11sp", color=(0.88, 0.85, 0.80, 1), halign="left", valign="middle")
         self.log_lbl.bind(size=self.log_lbl.setter("text_size"))
@@ -457,6 +474,7 @@ class LOTMinerApp(App):
         root.add_widget(screen)
         threading.Thread(target=self.sync_loop, daemon=True).start()
         return root
+
 
     def cycle_cores(self, _instance):
         idx = (self.core_choices.index(self.active_cores) + 1) % len(self.core_choices)
@@ -470,9 +488,10 @@ class LOTMinerApp(App):
         with self.p2p.lock:
             alive_cnt = len(self.p2p.active_peers)
             known_cnt = len(self.p2p.peers)
+            lot_h = self.p2p.lot_height
 
         info = Label(
-            text=f"Ваш P2P-узел: {my_addr}\nАктивных узлов-соседей: {alive_cnt} (в базе: {known_cnt})\nДобавьте IP телефона друга или узла:",
+            text=f"Ваш P2P-узел: {my_addr} | Блок LOT: #{lot_h}\nАктивных узлов: {alive_cnt} (в базе: {known_cnt})\nДобавьте IP телефона друга или узла:",
             font_size="12sp", halign="left", valign="middle", size_hint_y=None, height=dp(58)
         )
         info.bind(size=info.setter("text_size"))
@@ -633,10 +652,10 @@ class LOTMinerApp(App):
                 continue
 
             self.pool_sock = p_sock
-            eng = "C-ядро" if C_MINER else "Python"
+            eng = "ARMv8 Crypto" if C_MINER else "Python"
             self.ui_update(log_text=f"{host} | {eng} ({self.active_cores} яд.)...", prog=0.05, prog_col=(0.98, 0.60, 0.12, 0.95))
             try:
-                p_sock.sendall(b'{"id":1,"method":"mining.subscribe","params":["LOT_Solar_C/1.7"]}\n')
+                p_sock.sendall(b'{"id":1,"method":"mining.subscribe","params":["LOT_Solar_HW/2.0"]}\n')
                 p_sock.sendall(f'{{"id":2,"method":"mining.authorize","params":["{wallet}","x"]}}\n'.encode())
             except Exception:
                 continue
@@ -714,7 +733,7 @@ class LOTMinerApp(App):
                 nonce = tid * 500_000_000
 
             if C_MINER:
-                batch = 250000
+                batch = 1000000
                 found_c.value = 0
                 step = C_MINER.mine_batch(prefix, nonce, batch, ctypes.byref(found_c))
                 if step > 0:
@@ -751,7 +770,7 @@ class LOTMinerApp(App):
                     nonce = (nonce + batch) & 0xffffffff
                     with self.hash_lock:
                         self.total_hashes += batch
-                time.sleep(0.001)
+                time.sleep(0.0001)
             else:
                 for _ in range(15000):
                     if not self.running or self.job_version != local_ver:
