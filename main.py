@@ -263,6 +263,7 @@ class BlackHoleBitcoinWidget(Widget):
                 cp["lbl"].color = (1.0, 0.97, 0.90, alpha)
             self.coupons = alive
 
+
 class CardBox(BoxLayout):
     def __init__(self, bg=(0.08, 0.065, 0.055, 0.92), border=(0.42, 0.26, 0.12, 0.85), glow=(0.95, 0.52, 0.08, 0.045), radius=14, **kwargs):
         super().__init__(**kwargs)
@@ -363,15 +364,17 @@ class SunActionButton(ButtonBehavior, CardBox):
             self.state_lbl.color = (0.99, 0.68, 0.18, 1)
 
 
+
 class LOTMinerApp(App):
     def build(self):
         self.running = False
         self.core_choices = [1, 4, 8]
         self.active_cores = 4
-        os.makedirs(self.user_data_dir, exist_ok=True)
-        self.cfg_file = os.path.join(self.user_data_dir, "lot_cfg.json")
-        self.stats_file = os.path.join(self.user_data_dir, "lot_miner_stats.json")
-        self.cmd_file = os.path.join(self.user_data_dir, "lot_miner_cmd.json")
+        shared_dir = os.path.abspath(".")
+        os.makedirs(shared_dir, exist_ok=True)
+        self.cfg_file = os.path.join(shared_dir, "lot_cfg.json")
+        self.stats_file = os.path.join(shared_dir, "lot_miner_stats.json")
+        self.cmd_file = os.path.join(shared_dir, "lot_miner_cmd.json")
 
         saved_cfg = self.load_cfg()
         self.active_cores = int(saved_cfg.get("cores", 4))
@@ -466,6 +469,7 @@ class LOTMinerApp(App):
         Clock.schedule_interval(self.poll_service_stats, 1.0)
         self.poll_service_stats(0)
         return root
+
 
 
     def send_service_cmd(self, payload: dict):
@@ -624,7 +628,6 @@ class LOTMinerApp(App):
     def on_resume(self):
         self.bh_widget.paused = False
         self.poll_service_stats(0)
-
 
 if __name__ == "__main__":
     LOTMinerApp().run()
