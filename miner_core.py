@@ -21,7 +21,6 @@ POOLS = [
 DIFF1_TARGET = 0x00000000FFFF0000000000000000000000000000000000000000000000000000
 dsha = lambda b: hashlib.sha256(hashlib.sha256(b).digest()).digest()
 
-
 def get_android_data_dir() -> str:
     try:
         from jnius import autoclass
@@ -43,7 +42,6 @@ def get_android_data_dir() -> str:
     base = os.path.abspath(".")
     os.makedirs(base, exist_ok=True)
     return base
-
 
 def get_battery_telemetry():
     try:
@@ -78,7 +76,6 @@ def get_battery_telemetry():
     except Exception:
         return 0.0, 100, True
 
-
 def load_c_miner():
     try:
         from jnius import autoclass
@@ -105,24 +102,29 @@ def load_c_miner():
     except Exception:
         return None
 
-
 def swap32_hex(h: str) -> bytes:
     b = bytes.fromhex(h)
     return b"".join(b[i:i + 4][::-1] for i in range(0, len(b), 4))
 
-
 def nbits_to_target(nbits_hex: str) -> int:
     b = bytes.fromhex(nbits_hex)
     return int.from_bytes(b[1:], "big") * (1 << (8 * (b[0] - 3)))
-
 
 def diff_to_target(diff: float) -> int:
     if diff <= 0:
         return DIFF1_TARGET
     return int(DIFF1_TARGET / diff)
 
+def format_diff(val: float) -> str:
+    if val <= 0:
+        return "0"
+    for suffix, div in (("T", 1e12), ("G", 1e9), ("M", 1e6), ("K", 1e3)):
+        if val >= div:
+            return f"{val / div:.2f}{suffix}"
+    return f"{val:.1f}"
+
 class MinerEngine:
-    def __init__(self, data_dir=None, client_tag="LOT_Chip_BG/3.6"):
+    def __init__(self, data_dir=None, client_tag="LOT_Chip_BG/3.7"):
         self.data_dir = data_dir or get_android_data_dir()
         os.makedirs(self.data_dir, exist_ok=True)
         self.client_tag = client_tag
@@ -142,6 +144,7 @@ class MinerEngine:
         self.shares_found = 0
         self.pool_shares_sent = 0
         self.btc_blocks_found = 0
+        self.best_difficulty = 0.0
         self.total_hashes = 0
         self.current_khs = 0.0
         self.active_pool = "OFFLINE"
@@ -172,6 +175,7 @@ class MinerEngine:
                 self.shares_found = int(st.get("shares_found", 0))
                 self.pool_shares_sent = int(st.get("pool_shares_sent", 0))
                 self.btc_blocks_found = int(st.get("btc_blocks_found", 0))
+                self.best_difficulty = float(st.get("best_difficulty", 0.0))
                 self.last_ticket_prevhash = st.get("last_ticket_prevhash", "")
         except Exception:
             pass
@@ -243,6 +247,8 @@ class MinerEngine:
                     "shares_found": self.shares_found,
                     "pool_shares_sent": self.pool_shares_sent,
                     "pool_diff": self.pool_difficulty,
+                    "best_difficulty": self.best_difficulty,
+                    "best_diff_fmt": format_diff(self.best_difficulty),
                     "btc_blocks_found": self.btc_blocks_found,
                     "won_lot": won_lot,
                     "luck": luck,
@@ -325,7 +331,6 @@ class MinerEngine:
                 return True
             except Exception:
                 return False
-
 
     def pool_reader_loop(self):
         t0 = time.time()
@@ -440,15 +445,22 @@ class MinerEngine:
     def _on_share_found(self, prevhash, header, win_nonce, btc_target, job_id, en2, ntime):
         h = dsha(header)[::-1]
         h_int = int.from_bytes(h, "big")
+        share_diff = (DIFF1_TARGET / h_int) if h_int > 0 else 0.0
         is_btc_block = h_int <= btc_target
         is_pool_share = h_int <= self.pool_target
         send_ticket = False
+        is_new_record = False
 
         with self.hash_lock:
             self.shares_found += 1
+            if share_diff > self.best_difficulty:
+                self.best_difficulty = share_diff
+                is_new_record = True
             if is_btc_block:
                 self.btc_blocks_found += 1
                 self.log_text = f"БЛОК BITCOIN ДОБЫТ на {self.active_pool}!"
+            elif is_new_record:
+                self.log_text = f"НОВЫЙ РЕКОРД СЛОЖНОСТИ: {format_diff(share_diff)}"
             if is_pool_share:
                 self.pool_shares_sent += 1
             if prevhash != self.last_ticket_prevhash:
@@ -468,7 +480,8 @@ class MinerEngine:
             with self.hash_lock:
                 if ok:
                     self.tickets_sent += 1
-                self.log_text = f"Чип подписал билет ({ans})"
+                if not is_btc_block and not is_new_record:
+                    self.log_text = f"Чип подписал билет ({ans})"
                 self.prog = 1.0
                 self.ticket_ready = True
         self.save_stats()
