@@ -1,4 +1,4 @@
-name: Build LOT Miner APK
+name: Build BLT Miner APK
 
 on:
   workflow_dispatch:
@@ -14,6 +14,16 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Cache Buildozer packages & SDK
+        uses: actions/cache@v4
+        with:
+          path: |
+            .buildozer
+            /home/user/.buildozer
+          key: buildozer-arm64-${{ hashFiles('buildozer.spec') }}-v1
+          restore-keys: |
+            buildozer-arm64-
 
       - name: Fix Buildozer build-tools version
         run: python3 -c "import buildozer.targets.android as a, pathlib; p = pathlib.Path(a.__file__); p.write_text(p.read_text().replace('sorted(available_v_build_tools)[-1]', '__import__(\"packaging.version\").version.Version(\"33.0.2\")'))"
@@ -31,5 +41,5 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: LOT_Miner_APK
+          name: BLT_Miner_APK
           path: bin/*.apk
