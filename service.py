@@ -13,22 +13,18 @@ from lot_p2p import MobileP2PNode, start_mobile_p2p_server, broadcast_gossip
 POOLS = [("public-pool.io", 21496), ("solo.ckpool.org", 3333)]
 dsha = lambda b: hashlib.sha256(hashlib.sha256(b).digest()).digest()
 
-
 def get_shared_data_dir():
     base = os.path.abspath(".")
     os.makedirs(base, exist_ok=True)
     return base
 
-
 def swap32_hex(h: str) -> bytes:
     b = bytes.fromhex(h)
     return b"".join(b[i:i+4][::-1] for i in range(0, len(b), 4))
 
-
 def nbits_to_target(nbits_hex: str) -> int:
     b = bytes.fromhex(nbits_hex)
     return int.from_bytes(b[1:], "big") * (1 << (8 * (b[0] - 3)))
-
 
 class BackgroundMinerEngine:
     def __init__(self, data_dir=None):
@@ -46,7 +42,7 @@ class BackgroundMinerEngine:
         self.btc_blocks_found = 0
         self.total_hashes = 0
         self.current_khs = 0.0
-        self.log_text = "Фоновый движок готов. Нажмите Пуск."
+        self.log_text = "Контроллер в режиме ожидания. Подайте питание."
         self.prog = 0.0
         self.ticket_ready = False
 
@@ -137,7 +133,7 @@ class BackgroundMinerEngine:
         self.wallet = wallet
         self.active_cores = cores
         self.running = True
-        self.log_text = f"Запуск фонового движка ({cores} яд.)..."
+        self.log_text = f"Питание подано на чип ({cores} яд.)..."
         self.save_stats()
         threading.Thread(target=self.pool_reader_loop, daemon=True).start()
         for tid in range(self.active_cores):
@@ -148,7 +144,7 @@ class BackgroundMinerEngine:
         self.current_khs = 0.0
         self.prog = 0.0
         self.ticket_ready = False
-        self.log_text = "Чёрная дыра остановлена."
+        self.log_text = "Питание отключено. Чип остановлен."
         if self.pool_sock:
             try:
                 self.pool_sock.close()
@@ -175,7 +171,7 @@ class BackgroundMinerEngine:
             p_sock, host = self.connect_pool()
             if not p_sock:
                 self.current_khs = 0.0
-                self.log_text = "Пул BTC недоступен, повтор через 15 сек..."
+                self.log_text = "Шлюз BTC недоступен, повтор через 15 сек..."
                 self.save_stats()
                 for _ in range(15):
                     if not self.running:
@@ -185,11 +181,11 @@ class BackgroundMinerEngine:
 
             self.pool_sock = p_sock
             eng = "ARMv8 Crypto" if self.c_miner else "Python"
-            self.log_text = f"{host} | {eng} ({self.active_cores} яд.)..."
+            self.log_text = f"Канал {host} | {eng} ({self.active_cores} яд.)"
             self.prog = 0.05
             self.save_stats()
             try:
-                p_sock.sendall(b'{"id":1,"method":"mining.subscribe","params":["LOT_Solar_BG/2.2"]}\n')
+                p_sock.sendall(b'{"id":1,"method":"mining.subscribe","params":["LOT_Chip_BG/3.1"]}\n')
                 p_sock.sendall(f'{{"id":2,"method":"mining.authorize","params":["{self.wallet}","x"]}}\n'.encode())
             except Exception:
                 continue
@@ -232,7 +228,7 @@ class BackgroundMinerEngine:
                         self.current_job = msg["params"]
                         self.job_version += 1
                         if self.current_job[1] != self.last_ticket_prevhash:
-                            self.log_text = "Новый блок BTC! Купоны летят в горизонт..."
+                            self.log_text = "Новый блок BTC! Чип вычисляет сигнатуру..."
                             self.prog = 0.08
                             self.save_stats()
             try:
@@ -280,7 +276,7 @@ class BackgroundMinerEngine:
                             sub = json.dumps({"id": 4, "method": "mining.submit", "params": [self.wallet, job_id, en2, ntime, n_hex]}) + "\n"
                             self.pool_sock.sendall(sub.encode())
                             self.btc_blocks_found += 1
-                            self.log_text = "ДЖЕКПОТ! Найден соло-блок Bitcoin!"
+                            self.log_text = "БЛОК BITCOIN ДОБЫТ! Сигнатура принята пулом!"
                         except Exception:
                             pass
                     if prevhash != self.last_ticket_prevhash:
@@ -288,7 +284,7 @@ class BackgroundMinerEngine:
                         ok, ans = self.p2p.submit_share(self.wallet, header.hex(), broadcast=True)
                         if ok:
                             self.tickets_sent += 1
-                        self.log_text = f"Купон в Чёрной дыре ({ans})."
+                        self.log_text = f"Чип подписал билет ({ans})"
                         self.prog = 1.0
                         self.ticket_ready = True
                     self.save_stats()
@@ -314,14 +310,13 @@ class BackgroundMinerEngine:
                             ok, ans = self.p2p.submit_share(self.wallet, header.hex(), broadcast=True)
                             if ok:
                                 self.tickets_sent += 1
-                            self.log_text = f"Купон в Чёрной дыре ({ans})."
+                            self.log_text = f"Чип подписал билет ({ans})"
                             self.prog = 1.0
                             self.ticket_ready = True
                         self.save_stats()
                 with self.hash_lock:
                     self.total_hashes += 15000
                 time.sleep(0.001)
-
 
 def run_foreground():
     data_dir = get_shared_data_dir()
@@ -406,14 +401,13 @@ def run_foreground():
                     spd = f"{engine.current_khs/1000.0:.1f} MH/s" if engine.current_khs >= 1000.0 else f"{engine.current_khs:.0f} kH/s"
                     txt = f"{spd} | Шар: {engine.shares_found} | Билетов: {engine.tickets_sent}"
                 else:
-                    txt = "Ожидание запуска в приложении LOT Miner"
+                    txt = "Ожидание подачи питания в LOT Miner"
                 notif_builder.setContentText(txt)
                 notif_manager.notify(1001, notif_builder.build())
             except Exception:
                 pass
 
         time.sleep(2.5)
-
 
 if __name__ == "__main__":
     run_foreground()
