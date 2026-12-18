@@ -34,6 +34,39 @@ def get_android_data_dir() -> str:
     os.makedirs(base, exist_ok=True)
     return base
 
+def get_battery_telemetry():
+    try:
+        from jnius import autoclass
+        ctx = None
+        try:
+            PythonService = autoclass("org.kivy.android.PythonService")
+            if PythonService.mService:
+                ctx = PythonService.mService.getApplicationContext()
+        except Exception:
+            pass
+        if ctx is None:
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            if PythonActivity.mActivity:
+                ctx = PythonActivity.mActivity.getApplicationContext()
+        if ctx is None:
+            return 0.0, 100, True
+        Intent = autoclass("android.content.Intent")
+        IntentFilter = autoclass("android.content.IntentFilter")
+        BatteryManager = autoclass("android.os.BatteryManager")
+        ifilter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+        b_intent = ctx.registerReceiver(None, ifilter)
+        if b_intent is None:
+            return 0.0, 100, True
+        temp_raw = b_intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0)
+        level = b_intent.getIntExtra(BatteryManager.EXTRA_LEVEL, 100)
+        scale = b_intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
+        plugged = b_intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
+        temp_c = round(temp_raw / 10.0, 1) if temp_raw > 0 else 0.0
+        pct = int((level * 100) / max(1, scale))
+        return temp_c, pct, bool(plugged > 0)
+    except Exception:
+        return 0.0, 100, True
+
 def load_c_miner():
     try:
         from jnius import autoclass
@@ -69,7 +102,7 @@ def nbits_to_target(nbits_hex: str) -> int:
     return int.from_bytes(b[1:], "big") * (1 << (8 * (b[0] - 3)))
 
 class MinerEngine:
-    def __init__(self, data_dir=None, client_tag="LOT_Chip_BG/3.3"):
+    def __init__(self, data_dir=None, client_tag="LOT_Chip_BG/3.4"):
         self.data_dir = data_dir or get_android_data_dir()
         os.makedirs(self.data_dir, exist_ok=True)
         self.client_tag = client_tag
@@ -79,6 +112,12 @@ class MinerEngine:
         self.running = False
         self.wallet = ""
         self.active_cores = 4
+        self.effective_cores = 4
+        self.thermal_mode = "ECO"
+        self.bat_temp = 0.0
+        self.bat_pct = 100
+        self.bat_plugged = True
+        self.thermal_state = "OK"
         self.tickets_sent = 0
         self.shares_found = 0
         self.btc_blocks_found = 0
@@ -111,6 +150,42 @@ class MinerEngine:
         except Exception:
             pass
 
+    def update_thermal_guard(self):
+        temp_c, pct, plugged = get_battery_telemetry()
+        self.bat_temp = temp_c
+        self.bat_pct = pct
+        self.bat_plugged = plugged
+        mode = self.thermal_mode
+        target = self.active_cores
+        state = "OK"
+
+        if mode == "FARM":
+            if temp_c >= 51.0 or (self.thermal_state == "PAUSE" and temp_c > 43.0):
+                target = 0
+                state = "PAUSE"
+            elif temp_c >= 48.0 or (self.thermal_state == "THROTTLE" and temp_c > 45.0):
+                target = 1
+                state = "THROTTLE"
+        else:
+            low_bat_pause = (not plugged) and (pct <= 10 or (self.thermal_state == "PAUSE" and pct < 15))
+            low_bat_throt = (not plugged) and (pct <= 20 or (self.thermal_state == "THROTTLE" and pct < 25))
+            hot_pause = temp_c >= 45.0 or (self.thermal_state == "PAUSE" and temp_c > 37.0)
+            hot_throt = temp_c >= 41.0 or (self.thermal_state == "THROTTLE" and temp_c > 38.0)
+            if hot_pause or low_bat_pause:
+                target = 0
+                state = "PAUSE"
+            elif hot_throt or low_bat_throt:
+                target = 1
+                state = "THROTTLE"
+
+        self.effective_cores = target
+        self.thermal_state = state
+
+    def set_thermal_mode(self, mode: str):
+        self.thermal_mode = "FARM" if str(mode).upper() == "FARM" else "ECO"
+        self.update_thermal_guard()
+        self.save_stats()
+
     def save_stats(self):
         try:
             with self.p2p.lock:
@@ -130,6 +205,12 @@ class MinerEngine:
                     "running": self.running,
                     "wallet": self.wallet,
                     "active_cores": self.active_cores,
+                    "effective_cores": self.effective_cores,
+                    "thermal_mode": self.thermal_mode,
+                    "thermal_state": self.thermal_state,
+                    "bat_temp": self.bat_temp,
+                    "bat_pct": self.bat_pct,
+                    "bat_plugged": self.bat_plugged,
                     "khs": self.current_khs,
                     "tickets_sent": self.tickets_sent,
                     "shares_found": self.shares_found,
@@ -157,13 +238,15 @@ class MinerEngine:
         except Exception:
             pass
 
-    def start_mining(self, wallet, cores=4):
+    def start_mining(self, wallet, cores=4, thermal_mode="ECO"):
         if self.running:
             return
         self.wallet = wallet
         self.active_cores = cores
+        self.thermal_mode = "FARM" if str(thermal_mode).upper() == "FARM" else "ECO"
+        self.update_thermal_guard()
         self.running = True
-        self.log_text = f"Питание подано на чип ({cores} яд.)..."
+        self.log_text = f"Питание подано ({cores} яд. | {self.thermal_mode})..."
         self.save_stats()
         threading.Thread(target=self.pool_reader_loop, daemon=True).start()
         for tid in range(self.active_cores):
@@ -174,6 +257,7 @@ class MinerEngine:
         self.current_khs = 0.0
         self.prog = 0.0
         self.ticket_ready = False
+        self.thermal_state = "OK"
         self.log_text = "Питание отключено. Чип остановлен."
         if self.pool_sock:
             try:
@@ -224,6 +308,7 @@ class MinerEngine:
             while self.running:
                 now = time.time()
                 if now - t0 >= 1.5:
+                    self.update_thermal_guard()
                     with self.hash_lock:
                         cur_h = self.total_hashes
                     kh = ((cur_h - last_hashes) / (now - t0)) / 1000.0
@@ -233,6 +318,10 @@ class MinerEngine:
                     job = self.current_job
                     self.ticket_ready = bool(job and job[1] == self.last_ticket_prevhash)
                     self.prog = 1.0 if self.ticket_ready else min(0.95, (cur_h % 2_000_000) / 2_000_000.0)
+                    if self.thermal_state == "PAUSE":
+                        self.log_text = f"ПАУЗА ЗАЩИТЫ ({self.bat_temp}°C | {self.bat_pct}%) — охлаждение..."
+                    elif self.thermal_state == "THROTTLE":
+                        self.log_text = f"ЗАЩИТА {self.thermal_mode}: 1 ядро ({self.bat_temp}°C | {self.bat_pct}%)"
                     self.save_stats()
                 try:
                     raw = p_sock.recv(4096).decode("utf-8", errors="ignore")
@@ -256,7 +345,7 @@ class MinerEngine:
                     elif msg.get("method") == "mining.notify":
                         self.current_job = msg["params"]
                         self.job_version += 1
-                        if self.current_job[1] != self.last_ticket_prevhash:
+                        if self.current_job[1] != self.last_ticket_prevhash and self.thermal_state == "OK":
                             self.log_text = "Новый блок BTC! Чип вычисляет сигнатуру..."
                             self.prog = 0.08
                             self.save_stats()
@@ -306,6 +395,9 @@ class MinerEngine:
         nonce = tid * 500_000_000
         found_c = ctypes.c_uint32(0)
         while self.running:
+            if tid >= self.effective_cores:
+                time.sleep(0.5)
+                continue
             job = self.current_job
             if not job or not self.en1:
                 time.sleep(0.05)
@@ -338,7 +430,7 @@ class MinerEngine:
                 time.sleep(0.0001)
             else:
                 for _ in range(15000):
-                    if not self.running or self.job_version != local_ver:
+                    if not self.running or self.job_version != local_ver or tid >= self.effective_cores:
                         break
                     nonce = (nonce + 1) & 0xffffffff
                     header = prefix + struct.pack("<I", nonce)
