@@ -590,3 +590,171 @@ class LOTMinerApp(App):
         self.chip_widget.active_cores = self.active_cores
         self.save_cfg(self.addr_input.text.strip(), self.running)
         self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] Конфигурация ядер: {self.active_cores}"
+
+    def open_p2p_popup(self, _instance):
+        st = self.last_srv_stats or {}
+        my_addr = f"{get_local_ip()}:8545"
+        lot_h = int(st.get("lot_height", 0))
+        peers_cnt = int(st.get("peers_cnt", 0))
+        pot_cnt = int(st.get("pot_cnt", 0))
+        luck = float(st.get("luck", 1.0))
+        in_pot = bool(st.get("in_pot", False))
+        cd_left = int(st.get("cd_left", 0))
+        active_peers = st.get("active_peers", [])
+        recent_tickets = st.get("recent_tickets", [])
+
+        if cd_left > 0:
+            pot_status = f"ОТДЫХ ({cd_left} бл. BTC)"
+        elif in_pot:
+            pot_status = "БИЛЕТ В КУБЫШКЕ"
+        else:
+            pot_status = "ОЖИДАНИЕ ШАРЫ"
+
+        peers_txt = "\n".join([f"• {p}" for p in active_peers]) if active_peers else "• Локальный режим (нет внешних пиров)"
+        if recent_tickets:
+            tk_lines = []
+            for t in recent_tickets:
+                w_short = str(t.get("winner", ""))[:10] + "..."
+                tk_lines.append(f"• {t.get('ticket')} | +{t.get('reward')} LOT ({w_short})")
+            tickets_txt = "\n".join(tk_lines)
+        else:
+            tickets_txt = "• Розыгрышей пока не зафиксировано"
+
+        summary = (
+            f"Мой узел: {my_addr} | Блок LOT: #{lot_h}\n"
+            f"Статус: {pot_status} | В кубышке: {pot_cnt} уч.\n"
+            f"Множитель удачи: x{luck:.2f} | Сеть: {peers_cnt + 1} узл.\n\n"
+            f"АКТИВНЫЕ УЗЛЫ:\n{peers_txt}\n\n"
+            f"ПОСЛЕДНИЕ ВЫИГРЫШИ LOT:\n{tickets_txt}"
+        )
+
+        box = BoxLayout(orientation="vertical", padding=dp(10), spacing=dp(6))
+        scroll = ScrollView(size_hint=(1, 1))
+        info = Label(text=summary, font_size="11.5sp", halign="left", valign="top", size_hint_y=None)
+        info.bind(width=lambda inst, val: setattr(inst, "text_size", (val, None)))
+        info.bind(texture_size=lambda inst, val: setattr(inst, "height", val[1] + dp(8)))
+        scroll.add_widget(info)
+        box.add_widget(scroll)
+
+        peer_in = TextInput(hint_text="Внешний узел: IP:8545", multiline=False, font_size="12.5sp", size_hint_y=None, height=dp(36))
+        box.add_widget(peer_in)
+
+        row = BoxLayout(orientation="horizontal", spacing=dp(8), size_hint_y=None, height=dp(38))
+        btn_copy = Button(text="Копировать мой IP", font_size="11.5sp", background_color=(0.18, 0.36, 0.58, 1))
+        btn_add = Button(text="Подключить", font_size="11.5sp", background_color=(0.75, 0.42, 0.08, 1))
+        row.add_widget(btn_copy)
+        row.add_widget(btn_add)
+        box.add_widget(row)
+
+        pop = Popup(title="Монитор сети P2P LOT", content=box, size_hint=(0.92, 0.78))
+
+        def _copy(_):
+            Clipboard.copy(my_addr)
+            self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] Адрес {my_addr} скопирован в буфер"
+            pop.dismiss()
+
+        def _add(_):
+            val = peer_in.text.strip()
+            if val:
+                self.send_service_cmd({"action": "add_peer", "peer": val})
+                if self.fb_engine:
+                    self.fb_engine.p2p.add_peer(val)
+                self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] Добавлен узел: {val}"
+            pop.dismiss()
+
+        btn_copy.bind(on_press=_copy)
+        btn_add.bind(on_press=_add)
+        pop.open()
+
+    def toggle_mining(self, _instance):
+        if not self.running:
+            addr = self.addr_input.text.strip()
+            if not (addr.startswith("1") or addr.startswith("3") or addr.startswith("bc1")) or len(addr) < 26:
+                self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] ОШИБКА: неверный формат BTC-адреса"
+                return
+            self.save_cfg(addr, True)
+            set_android_background_mode(True, ask_battery=True)
+            self.send_service_cmd({"action": "start", "wallet": addr, "cores": self.active_cores})
+            self._set_running_visuals(True)
+            self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] Питание подано. Запуск {self.active_cores} ядер..."
+            Clock.schedule_once(lambda _dt: self._verify_service_alive(addr), 3.0)
+        else:
+            addr = self.addr_input.text.strip()
+            self.save_cfg(addr, False)
+            self.send_service_cmd({"action": "stop"})
+            if self.fb_engine:
+                self.fb_engine.stop_mining()
+            self._set_running_visuals(False)
+            self.mod_speed.val_lbl.text = "0.0 kH/s"
+            self.prog_bar.set_progress(0.0)
+
+    def _verify_service_alive(self, wallet):
+        if not self.running:
+            return
+        try:
+            if os.path.exists(self.stats_file):
+                with open(self.stats_file, "r", encoding="utf-8") as f:
+                    st = json.load(f)
+                if st.get("running") and (time.time() - float(st.get("ts", 0))) < 5.0:
+                    return
+        except Exception:
+            pass
+        if self.fb_engine is None:
+            self.fb_engine = MinerEngine(data_dir=get_android_data_dir(), client_tag="LOT_Chip_HW/3.3")
+        self.fb_engine.start_mining(wallet, self.active_cores)
+
+    def full_exit(self, _instance):
+        self.save_cfg(self.addr_input.text.strip(), False)
+        self.send_service_cmd({"action": "exit"})
+        if self.fb_engine:
+            self.fb_engine.stop_mining()
+        set_android_background_mode(False)
+        App.get_running_app().stop()
+
+    def poll_service_stats(self, _dt):
+        try:
+            if not os.path.exists(self.stats_file):
+                return
+            with open(self.stats_file, "r", encoding="utf-8") as f:
+                st = json.load(f)
+            self.last_srv_stats = st
+            srv_run = bool(st.get("running", False))
+            if srv_run != self.running:
+                self._set_running_visuals(srv_run)
+                if srv_run and st.get("wallet") and not self.addr_input.text.strip():
+                    self.addr_input.text = st["wallet"]
+            kh = float(st.get("khs", 0.0))
+            if srv_run:
+                self.mod_speed.val_lbl.text = f"{kh / 1000.0:.2f} MH/s" if kh >= 1000.0 else f"{kh:.1f} kH/s"
+            else:
+                self.mod_speed.val_lbl.text = "0.0 kH/s"
+            new_shares = int(st.get("shares_found", 0))
+            prev_sh = getattr(self, "_prev_srv_shares", 0)
+            if new_shares > prev_sh and prev_sh > 0:
+                self.chip_widget.trigger_share_wave()
+            self._prev_srv_shares = new_shares
+            self.mod_tickets.val_lbl.text = str(st.get("tickets_sent", 0))
+            self.mod_shares.val_lbl.text = str(new_shares)
+            self.mod_blocks.val_lbl.text = str(st.get("btc_blocks_found", 0))
+            self.mod_won.val_lbl.text = f"{st.get('won_lot', 0)} LOT"
+            peers_cnt = int(st.get("peers_cnt", 0))
+            self.node_btn.text = f"P2P:{peers_cnt + 1} [+]"
+            t_ready = bool(st.get("ticket_ready", False))
+            col = (0.25, 0.94, 0.60, 0.95) if t_ready else (1.0, 0.62, 0.14, 0.98)
+            self.prog_bar.set_progress(float(st.get("prog", 0.0)), col)
+            log_msg = st.get("log_text", "")
+            if log_msg:
+                self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] {log_msg}"
+        except Exception:
+            pass
+
+    def on_pause(self):
+        self.chip_widget.paused = True
+        return True
+
+    def on_resume(self):
+        self.chip_widget.paused = False
+        self.poll_service_stats(0)
+
+if __name__ == "__main__":
+    LOTMinerApp().run()
