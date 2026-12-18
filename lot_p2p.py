@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import re
 import socket
 import threading
 import time
@@ -19,6 +20,9 @@ MAX_LUCK_MULTIPLIER = 3.0
 DECIMALS = 10**18
 MAX_SUPPLY = 21_000_000 * DECIMALS
 UDP_BEACON_PORT = 8546
+MAX_HTTP_BODY_BYTES = 512 * 1024
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+PEER_RE = re.compile(r"^https?://[a-zA-Z0-9.-]+:\d{1,5}$")
 
 SEED_PEERS = [
     "http://" + "192.168.1.3:8545",
@@ -61,22 +65,35 @@ class MobileP2PNode:
         self.load_peers()
         self.load_state()
 
+    def _is_valid_peer_url(self, url: str) -> bool:
+        if not PEER_RE.match(url):
+            return False
+        try:
+            port = int(url.rsplit(":", 1)[1])
+            return 1 <= port <= 65535
+        except Exception:
+            return False
+
     def load_peers(self):
         with self.lock:
             if os.path.exists(self.peers_file):
                 try:
                     with open(self.peers_file, "r", encoding="utf-8") as f:
                         for p in json.load(f):
-                            if isinstance(p, str) and p.startswith("http"):
-                                self.peers.add(p.strip().rstrip("/"))
+                            if isinstance(p, str):
+                                clean = p.strip().rstrip("/")
+                                if self._is_valid_peer_url(clean):
+                                    self.peers.add(clean)
                 except Exception:
                     pass
 
     def save_peers(self):
         with self.lock:
             try:
-                with open(self.peers_file, "w", encoding="utf-8") as f:
+                tmp = self.peers_file + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
                     json.dump(list(self.peers)[:200], f, ensure_ascii=False)
+                os.replace(tmp, self.peers_file)
             except Exception:
                 pass
 
@@ -88,10 +105,14 @@ class MobileP2PNode:
             url = "http://" + url
         if ":" not in url.split("//", 1)[1]:
             url += ":8545"
+        if not self._is_valid_peer_url(url):
+            return False
         my_url = f"http://{get_local_ip()}:8545"
         if url == my_url or "127.0.0.1" in url or "localhost" in url or "0.0.0.0" in url:
             return False
         with self.lock:
+            if len(self.peers) >= 200 and url not in self.peers:
+                return False
             if url not in self.peers:
                 self.peers.add(url)
                 self.save_peers()
@@ -100,17 +121,28 @@ class MobileP2PNode:
 
     def verify_state_integrity(self, data: dict) -> bool:
         try:
+            if not isinstance(data, dict):
+                return False
             unissued = int(data["unissued_pool"])
             burned = int(data["total_burned"])
             lot_h = int(data.get("lot_height", 0))
-            if unissued < 0 or burned < 0 or unissued > MAX_SUPPLY or lot_h < 0:
+            btc_h = int(data.get("last_btc_height", 0))
+            if unissued < 0 or burned < 0 or unissued > MAX_SUPPLY or lot_h < 0 or btc_h < 0:
                 return False
-            if lot_h > 0 and len(str(data.get("last_lot_hash", ""))) != 64:
+            lot_hash = str(data.get("last_lot_hash", "")).lower()
+            if lot_h > 0 and not HEX64_RE.match(lot_hash):
+                return False
+            btc_hash = str(data.get("last_btc_hash", "")).lower()
+            if btc_h > 0 and btc_hash and not HEX64_RE.match(btc_hash):
                 return False
             accs = data.get("accounts", {})
+            if not isinstance(accs, dict) or len(accs) > 50000:
+                return False
             total_acc = 0
             for addr, info in accs.items():
-                if not (addr.startswith("1") or addr.startswith("3") or addr.startswith("bc1")):
+                if not isinstance(addr, str) or not isinstance(info, dict):
+                    return False
+                if not (addr.startswith("1") or addr.startswith("3") or addr.startswith("bc1")) or len(addr) < 26:
                     return False
                 bal = int(info.get("balance", "0"))
                 luck = float(info.get("luck_multiplier", 1.0))
@@ -119,8 +151,11 @@ class MobileP2PNode:
                 total_acc += bal
             if total_acc + unissued + burned != MAX_SUPPLY:
                 return False
-            for addr, sh in data.get("current_pot", {}).items():
-                if addr not in accs or not isinstance(sh, str) or len(sh) != 64:
+            pot = data.get("current_pot", {})
+            if not isinstance(pot, dict):
+                return False
+            for addr, sh in pot.items():
+                if addr not in accs or not isinstance(sh, str) or not HEX64_RE.match(sh.lower()):
                     return False
             return True
         except Exception:
@@ -145,6 +180,8 @@ class MobileP2PNode:
             }
 
     def import_full_state(self, data: dict) -> bool:
+        if not isinstance(data, dict):
+            return False
         if data.get("consensus_version", 1) != CONSENSUS_VERSION:
             return False
         if not self.verify_state_integrity(data):
@@ -152,11 +189,31 @@ class MobileP2PNode:
         with self.lock:
             remote_h = int(data.get("lot_height", 0))
             remote_btc = int(data.get("last_btc_height", 0))
+            remote_lot_hash = str(data.get("last_lot_hash", "")).lower()
+            remote_unissued = int(data["unissued_pool"])
+            remote_burned = int(data["total_burned"])
+
+            if remote_h < self.lot_height:
+                return False
+            if remote_h == self.lot_height and self.lot_height > 0:
+                if remote_lot_hash != self.last_lot_hash:
+                    return False
+                if remote_unissued != self.unissued_pool or remote_burned != self.total_burned:
+                    return False
+            if remote_h > self.lot_height:
+                if self.lot_height > 0 and remote_lot_hash == self.last_lot_hash:
+                    return False
+                if remote_unissued > self.unissued_pool:
+                    return False
+                if (remote_h - self.lot_height) > 50:
+                    return False
+
             if self.last_btc_height > 0 and remote_btc > 0:
                 if remote_btc < self.last_btc_height and remote_h >= self.lot_height:
                     return False
                 if (remote_h - self.lot_height) > (remote_btc - self.last_btc_height + 2):
                     return False
+
             better_chain = remote_h > self.lot_height
             same_chain_more_pot = (
                 remote_h == self.lot_height
@@ -167,18 +224,21 @@ class MobileP2PNode:
                 and remote_btc > self.last_btc_height
             )
             if better_chain or same_chain_more_pot or newer_btc_tip:
-                self.unissued_pool = int(data["unissued_pool"])
-                self.total_burned = int(data["total_burned"])
+                self.unissued_pool = remote_unissued
+                self.total_burned = remote_burned
                 self.lot_height = remote_h
                 self.last_btc_height = remote_btc
-                self.last_btc_hash = data["last_btc_hash"]
-                self.last_lot_hash = data["last_lot_hash"]
-                self.lottery_started = data["lottery_started"]
+                self.last_btc_hash = str(data.get("last_btc_hash", "")).lower()
+                self.last_lot_hash = remote_lot_hash
+                self.lottery_started = bool(data.get("lottery_started", False))
                 self.accounts = data["accounts"]
                 self.current_pot = data["current_pot"]
-                self.recent_tickets = data.get("recent_tickets", [])
-                self.recent_shares = data.get("recent_shares", [])
-                self.used_headers = set(data.get("used_headers", []))
+                self.recent_tickets = data.get("recent_tickets", [])[:30]
+                self.recent_shares = data.get("recent_shares", [])[:20]
+                self.used_headers = set(
+                    h for h in data.get("used_headers", [])
+                    if isinstance(h, str) and len(h) == 160
+                )
                 self.save_state()
                 return True
         return False
@@ -247,7 +307,7 @@ class MobileP2PNode:
     def submit_share(self, btc_address: str, header_hex: str, broadcast: bool = True) -> tuple[bool, str]:
         btc_address = str(btc_address).strip()
         header_hex = str(header_hex).strip().lower()
-        if not (btc_address.startswith("1") or btc_address.startswith("3") or btc_address.startswith("bc1")):
+        if not (btc_address.startswith("1") or btc_address.startswith("3") or btc_address.startswith("bc1")) or len(btc_address) < 26:
             return False, "Неверный формат BTC-адреса"
         try:
             header_bytes = bytes.fromhex(header_hex)
@@ -411,19 +471,43 @@ def start_mobile_p2p_server(p2p_node, port=8545):
                 self._send_json(404, {"error": "Not found"})
 
         def do_POST(self):
-            length = int(self.headers.get("Content-Length", 0))
-            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+            except ValueError:
+                self._send_json(400, {"error": "Invalid Content-Length"})
+                return
+            if length <= 0 or length > MAX_HTTP_BODY_BYTES:
+                self._send_json(413, {"error": "Payload too large"})
+                return
+            try:
+                raw_body = self.rfile.read(length).decode("utf-8")
+                body = json.loads(raw_body)
+            except Exception:
+                self._send_json(400, {"error": "Malformed JSON"})
+                return
+            if not isinstance(body, dict):
+                self._send_json(400, {"error": "Invalid JSON object"})
+                return
+
             if self.path == "/p2p/gossip":
                 if body.get("consensus_version", 1) == CONSENSUS_VERSION:
                     sp = body.get("sender_peer")
                     if sp:
                         p2p_node.add_peer(sp)
                     if body.get("type") == "share":
-                        p2p_node.submit_share(body["btc_address"], body["header_hex"], broadcast=False)
+                        addr = body.get("btc_address")
+                        hdr = body.get("header_hex")
+                        if isinstance(addr, str) and isinstance(hdr, str):
+                            p2p_node.submit_share(addr, hdr, broadcast=False)
                 with p2p_node.lock:
                     self._send_json(200, {"ok": True, "peers": list(p2p_node.peers)})
             elif self.path == "/submit_share":
-                ok, msg = p2p_node.submit_share(body["btc_address"], body["header_hex"], broadcast=True)
+                addr = body.get("btc_address")
+                hdr = body.get("header_hex")
+                if not isinstance(addr, str) or not isinstance(hdr, str):
+                    self._send_json(400, {"ok": False, "message": "Некорректные поля запроса"})
+                    return
+                ok, msg = p2p_node.submit_share(addr, hdr, broadcast=True)
                 self._send_json(200 if ok else 400, {"ok": ok, "message": msg})
             else:
                 self._send_json(404, {"error": "Not found"})
@@ -439,11 +523,14 @@ def start_mobile_p2p_server(p2p_node, port=8545):
 
     def _poll_peer(peer):
         try:
-            raw = urllib.request.urlopen(peer + "/p2p/state", timeout=2.5).read().decode("utf-8")
-            st = json.loads(raw)
+            raw = urllib.request.urlopen(peer + "/p2p/state", timeout=2.5).read(MAX_HTTP_BODY_BYTES + 1)
+            if len(raw) > MAX_HTTP_BODY_BYTES:
+                return None
+            st = json.loads(raw.decode("utf-8"))
             p2p_node.import_full_state(st)
-            for extra in st.get("peers", []):
-                p2p_node.add_peer(extra)
+            for extra in st.get("peers", [])[:50]:
+                if isinstance(extra, str):
+                    p2p_node.add_peer(extra)
             return peer
         except Exception:
             return None
