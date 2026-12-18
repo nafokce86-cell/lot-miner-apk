@@ -39,14 +39,17 @@ def run_foreground():
     except Exception:
         pass
 
-    engine = MinerEngine(data_dir=data_dir, client_tag="LOT_Chip_BG/3.2")
+    engine = MinerEngine(data_dir=data_dir, client_tag="LOT_Chip_BG/3.4")
 
     try:
         if os.path.exists(engine.cfg_file):
             with open(engine.cfg_file, "r", encoding="utf-8") as f:
                 cfg = json.load(f)
+            t_mode = cfg.get("thermal_mode", "ECO")
             if cfg.get("auto_run") and cfg.get("wallet"):
-                engine.start_mining(cfg["wallet"], int(cfg.get("cores", 4)))
+                engine.start_mining(cfg["wallet"], int(cfg.get("cores", 4)), thermal_mode=t_mode)
+            else:
+                engine.set_thermal_mode(t_mode)
     except Exception:
         pass
 
@@ -61,9 +64,15 @@ def run_foreground():
                     last_cmd_ts = ts
                     action = cmd.get("action")
                     if action == "start":
-                        engine.start_mining(cmd.get("wallet", ""), int(cmd.get("cores", 4)))
+                        engine.start_mining(
+                            cmd.get("wallet", ""),
+                            int(cmd.get("cores", 4)),
+                            thermal_mode=cmd.get("thermal_mode", "ECO"),
+                        )
                     elif action == "stop":
                         engine.stop_mining()
+                    elif action == "set_mode":
+                        engine.set_thermal_mode(cmd.get("thermal_mode", "ECO"))
                     elif action == "add_peer":
                         engine.p2p.add_peer(cmd.get("peer", ""))
                     elif action == "exit":
@@ -75,13 +84,15 @@ def run_foreground():
         if engine.running and engine.wallet:
             broadcast_gossip(engine.p2p, {"type": "ping", "addr": engine.wallet, "khs": engine.current_khs, "device": "Android P2P"})
 
+        engine.update_thermal_guard()
         engine.save_stats()
 
         if notif_builder and notif_manager:
             try:
                 if engine.running:
                     spd = f"{engine.current_khs / 1000.0:.1f} MH/s" if engine.current_khs >= 1000.0 else f"{engine.current_khs:.0f} kH/s"
-                    txt = f"{spd} | Шар: {engine.shares_found} | Билетов: {engine.tickets_sent}"
+                    t_str = f" | {engine.bat_temp}°C" if engine.bat_temp > 0 else ""
+                    txt = f"{spd} ({engine.effective_cores}/{engine.active_cores}яд){t_str} | Бил: {engine.tickets_sent}"
                 else:
                     txt = "Ожидание подачи питания в LOT Miner"
                 notif_builder.setContentText(txt)
