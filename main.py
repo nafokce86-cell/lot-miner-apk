@@ -254,7 +254,6 @@ class CryptoChipWidget(Widget):
                 self.pwr_timer = 0.0
                 self.pwr_pulses.append({"lane": random.choice([-1, 1]), "prog": 0.0})
 
-
         self.canvas.before.clear()
         with self.canvas.before:
             for side in range(4):
@@ -282,6 +281,7 @@ class CryptoChipWidget(Widget):
                     Color(0.32, 0.36, 0.42, 0.35)
                     Line(points=bus_pts, width=1.8)
                 Ellipse(pos=(bx0 - dp(3.5), btn_top_y - dp(3.5)), size=(dp(7), dp(7)))
+
             alive_pwr = []
             for pp in self.pwr_pulses:
                 pp["prog"] += dt * 1.45
@@ -459,186 +459,12 @@ class PowerSupplyButton(ButtonBehavior, InstrumentPanel):
             self.state_lbl.text = "ПУСК"
             self.state_lbl.color = (0.86, 0.90, 0.96, 1)
 
-class LOTMinerApp(App):
-    def build(self):
-        self.running = False
-        self.core_choices = [1, 4, 8]
-        self.active_cores = 4
-        self.thermal_mode = "ECO"
-        shared_dir = get_android_data_dir()
-        os.makedirs(shared_dir, exist_ok=True)
-        self.cfg_file = os.path.join(shared_dir, "lot_cfg.json")
-        self.stats_file = os.path.join(shared_dir, "lot_miner_stats.json")
-        self.cmd_file = os.path.join(shared_dir, "lot_miner_cmd.json")
-        self.fb_engine = None
-        self.last_srv_stats = {}
-        saved_cfg = self.load_cfg()
-        self.active_cores = int(saved_cfg.get("cores", 4))
-        if self.active_cores not in self.core_choices:
-            self.active_cores = 4
-        self.thermal_mode = "FARM" if str(saved_cfg.get("thermal_mode", "ECO")).upper() == "FARM" else "ECO"
-        root = FloatLayout()
-        self.chip_widget = CryptoChipWidget()
-        self.chip_widget.active_cores = self.active_cores
-        root.add_widget(self.chip_widget)
-        screen = BoxLayout(orientation="vertical", padding=[dp(11), dp(8), dp(11), dp(8)], spacing=dp(5))
-        rack = BoxLayout(orientation="vertical", size_hint_y=None, height=dp(82), spacing=dp(4))
-        row1 = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(40), spacing=dp(4))
-        row2 = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(38), spacing=dp(4))
-        self.mod_speed = MetricModule("МОЩНОСТЬ ЧИПА", "0.0 kH/s", val_color=(1.0, 0.72, 0.22, 1), led=(0.45, 0.50, 0.58, 0.8), size_hint_x=0.40)
-        self.mod_shares = MetricModule("ШАРЫ SHA-256", "0", val_color=(0.90, 0.94, 0.98, 1), led=(0.35, 0.65, 0.95, 0.9), size_hint_x=0.30)
-        self.mod_tickets = MetricModule("БИЛЕТЫ LOT", "0", val_color=(0.99, 0.74, 0.24, 1), led=(0.98, 0.62, 0.14, 0.9), size_hint_x=0.30)
-        row1.add_widget(self.mod_speed)
-        row1.add_widget(self.mod_shares)
-        row1.add_widget(self.mod_tickets)
-        self.mod_blocks = MetricModule("СОЛО-БЛОКИ BTC", "0", val_color=(1.0, 0.55, 0.45, 1), led=(0.95, 0.35, 0.28, 0.9), size_hint_x=0.44)
-        self.mod_won = MetricModule("РЕЕСТР БАЛАНСА LOT", "0 LOT", val_color=(1.0, 0.84, 0.32, 1), led=(1.0, 0.72, 0.18, 1.0), size_hint_x=0.56)
-        row2.add_widget(self.mod_blocks)
-        row2.add_widget(self.mod_won)
-        rack.add_widget(row1)
-        rack.add_widget(row2)
-        screen.add_widget(rack)
-
-        self.wallet_slot = InstrumentPanel(
-            orientation="vertical", bg=(0.060, 0.070, 0.088, 0.96), border=(0.32, 0.36, 0.44, 0.90),
-            led=(0.45, 0.50, 0.58, 0.8), radius=10, padding=[dp(9), dp(6)], spacing=dp(4), size_hint_y=None, height=dp(74)
-        )
-        cap_row = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(22), spacing=dp(4))
-        self.term_lbl = Label(text="SYS // BTC_TERMINAL [UNLOCKED]", font_size="9sp", bold=True, color=(0.64, 0.70, 0.78, 1), halign="left", valign="middle")
-        self.term_lbl.bind(size=self.term_lbl.setter("text_size"))
-
-        mode_col = (0.98, 0.45, 0.22, 1) if self.thermal_mode == "FARM" else (0.35, 0.92, 0.62, 1)
-        mode_bg = (0.24, 0.11, 0.06, 0.96) if self.thermal_mode == "FARM" else (0.07, 0.20, 0.14, 0.96)
-        self.mode_btn = Button(text=self.thermal_mode, font_size="9.5sp", bold=True, color=mode_col, background_normal="", background_color=mode_bg, size_hint_x=None, width=dp(44))
-        self.mode_btn.bind(on_press=self.toggle_thermal_mode)
-
-        self.core_btn = Button(text=f"CORE:{self.active_cores}", font_size="9.5sp", bold=True, color=(0.99, 0.74, 0.24, 1), background_normal="", background_color=(0.16, 0.13, 0.08, 0.96), size_hint_x=None, width=dp(54))
-        self.core_btn.bind(on_press=self.cycle_cores)
-
-        self.node_btn = Button(text="P2P:1 [+]", font_size="9.5sp", bold=True, color=(0.35, 0.85, 0.98, 1), background_normal="", background_color=(0.07, 0.16, 0.22, 0.96), size_hint_x=None, width=dp(64))
-        self.node_btn.bind(on_press=self.open_p2p_popup)
-
-        self.exit_btn = Button(text="ВЫКЛ", font_size="9.5sp", bold=True, color=(1.0, 0.55, 0.50, 1), background_normal="", background_color=(0.24, 0.09, 0.09, 0.96), size_hint_x=None, width=dp(44))
-        self.exit_btn.bind(on_press=self.full_exit)
-
-        cap_row.add_widget(self.term_lbl)
-        cap_row.add_widget(self.mode_btn)
-        cap_row.add_widget(self.core_btn)
-        cap_row.add_widget(self.node_btn)
-        cap_row.add_widget(self.exit_btn)
-        self.wallet_slot.add_widget(cap_row)
-
-        self.addr_input = TextInput(
-            text=saved_cfg.get("wallet", ""), hint_text="Вставьте BTC-адрес (1... или bc1...)", multiline=False, font_size="12.5sp",
-            background_normal="", background_active="", background_disabled_normal="",
-            background_color=(0.035, 0.042, 0.054, 0.98), foreground_color=(0.98, 0.86, 0.52, 1),
-            disabled_foreground_color=(0.96, 0.76, 0.34, 1), hint_text_color=(0.44, 0.50, 0.58, 1),
-            cursor_color=(1.0, 0.64, 0.14, 1), padding=[dp(9), dp(7)], size_hint_y=None, height=dp(35),
-        )
-        self.wallet_slot.add_widget(self.addr_input)
-        screen.add_widget(self.wallet_slot)
-        screen.add_widget(Widget(size_hint_y=1.0))
-        self.pilot_btn = PowerSupplyButton()
-        self.pilot_btn.bind(on_press=self.toggle_mining)
-        screen.add_widget(self.pilot_btn)
-        self.prog_bar = RoundProgress()
-        screen.add_widget(self.prog_bar)
-        log_box = InstrumentPanel(bg=(0.048, 0.056, 0.070, 0.96), border=(0.24, 0.28, 0.35, 0.85), led=(0.96, 0.60, 0.14, 0.9), radius=8, padding=[dp(8), dp(5)], size_hint_y=None, height=dp(40))
-        self.log_lbl = Label(text=f"[{time.strftime('%H:%M:%S')}] Контроллер в режиме ожидания. Подайте питание.", font_size="10.5sp", color=(0.82, 0.86, 0.92, 1), halign="left", valign="middle")
-        self.log_lbl.bind(size=self.log_lbl.setter("text_size"))
-        log_box.add_widget(self.log_lbl)
-        screen.add_widget(log_box)
-        root.add_widget(screen)
-        set_android_background_mode(True, ask_battery=False)
-        Clock.schedule_interval(self.poll_service_stats, 1.0)
-        self.poll_service_stats(0)
-        return root
-
-    def _set_running_visuals(self, active: bool):
-        self.running = active
-        self.chip_widget.active = active
-        self.addr_input.disabled = active
-        self.core_btn.disabled = active
-        self.pilot_btn.set_active(active)
-        if active:
-            self.term_lbl.text = "SYS // BTC_TERMINAL [LOCKED]"
-            self.term_lbl.color = (1.0, 0.74, 0.26, 1)
-            self.wallet_slot.set_style((0.12, 0.085, 0.045, 0.96), (0.96, 0.58, 0.14, 0.95), (1.0, 0.65, 0.16, 1.0))
-            self.mod_speed.set_style((0.12, 0.085, 0.045, 0.96), (0.96, 0.58, 0.14, 0.90), (1.0, 0.65, 0.16, 1.0))
-        else:
-            self.term_lbl.text = "SYS // BTC_TERMINAL [UNLOCKED]"
-            self.term_lbl.color = (0.64, 0.70, 0.78, 1)
-            self.wallet_slot.set_style((0.060, 0.070, 0.088, 0.96), (0.32, 0.36, 0.44, 0.90), (0.45, 0.50, 0.58, 0.8))
-            self.mod_speed.set_style((0.065, 0.075, 0.095, 0.96), (0.26, 0.30, 0.38, 0.90), (0.45, 0.50, 0.58, 0.8))
-
-    def send_service_cmd(self, payload: dict):
-        try:
-            payload["ts"] = time.time()
-            tmp = self.cmd_file + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False)
-            os.replace(tmp, self.cmd_file)
-        except Exception:
-            pass
-
-    def load_cfg(self):
-        try:
-            if os.path.exists(self.cfg_file):
-                with open(self.cfg_file, "r", encoding="utf-8") as f:
-                    return json.load(f)
-        except Exception:
-            pass
-        return {}
-
-    def save_cfg(self, wallet, auto_run):
-        try:
-            with open(self.cfg_file, "w", encoding="utf-8") as f:
-                json.dump({
-                    "wallet": wallet,
-                    "cores": self.active_cores,
-                    "thermal_mode": self.thermal_mode,
-                    "auto_run": auto_run
-                }, f)
-        except Exception:
-            pass
-
-    def toggle_thermal_mode(self, _instance):
-        self.thermal_mode = "FARM" if self.thermal_mode == "ECO" else "ECO"
-        if self.thermal_mode == "FARM":
-            self.mode_btn.text = "FARM"
-            self.mode_btn.color = (0.98, 0.45, 0.22, 1)
-            self.mode_btn.background_color = (0.24, 0.11, 0.06, 0.96)
-            desc = "ФЕРМА (без лимита АКБ, порог 48°C)"
-        else:
-            self.mode_btn.text = "ECO"
-            self.mode_btn.color = (0.35, 0.92, 0.62, 1)
-            self.mode_btn.background_color = (0.07, 0.20, 0.14, 0.96)
-            desc = "СМАРТФОН (порог 41°C и АКБ >20%)"
-        self.save_cfg(self.addr_input.text.strip(), self.running)
-        self.send_service_cmd({"action": "set_mode", "thermal_mode": self.thermal_mode})
-        if self.fb_engine:
-            self.fb_engine.set_thermal_mode(self.thermal_mode)
-        self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] Режим: {desc}"
-
-    def cycle_cores(self, _instance):
-        idx = (self.core_choices.index(self.active_cores) + 1) % len(self.core_choices)
-        self.active_cores = self.core_choices[idx]
-        self.core_btn.text = f"CORE:{self.active_cores}"
-        self.chip_widget.active_cores = self.active_cores
-        self.save_cfg(self.addr_input.text.strip(), self.running)
-        self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] Конфигурация ядер: {self.active_cores}"
-
-    def open_p2p_popup(self, _instance):
-        st = self.last_srv_stats or {}
-        my_addr = f"{get_local_ip()}:8545"
-        lot_h = int(st.get("lot_height", 0))
-        peers_cnt = int(st.get("peers_cnt", 0))
-        pot_cnt = int(st.get("pot_cnt", 0))
-        luck = float(st.get("luck", 1.0))
-        in_pot = bool(st.get("in_pot", False))
         cd_left = int(st.get("cd_left", 0))
         bat_temp = float(st.get("bat_temp", 0.0))
         bat_pct = int(st.get("bat_pct", 100))
+        active_pool = st.get("active_pool", "OFFLINE")
+        pool_diff = int(st.get("pool_diff", 0))
+        pool_sh = int(st.get("pool_shares_sent", 0))
         active_peers = st.get("active_peers", [])
         recent_tickets = st.get("recent_tickets", [])
         if cd_left > 0:
@@ -658,6 +484,7 @@ class LOTMinerApp(App):
             tickets_txt = "• Розыгрышей пока не зафиксировано"
         summary = (
             f"Мой узел: {my_addr} | Блок LOT: #{lot_h}\n"
+            f"BTC-пул: {active_pool} (сложн. {pool_diff} | шар: {pool_sh})\n"
             f"Статус: {pot_status} | В кубышке: {pot_cnt} уч.\n"
             f"Удача: x{luck:.2f} | АКБ: {bat_temp}°C ({bat_pct}%) | Режим: {self.thermal_mode}\n\n"
             f"АКТИВНЫЕ УЗЛЫ ({peers_cnt + 1}):\n{peers_txt}\n\n"
@@ -741,7 +568,7 @@ class LOTMinerApp(App):
         except Exception:
             pass
         if self.fb_engine is None:
-            self.fb_engine = MinerEngine(data_dir=get_android_data_dir(), client_tag="LOT_Chip_HW/3.4")
+            self.fb_engine = MinerEngine(data_dir=get_android_data_dir(), client_tag="LOT_Chip_HW/3.6")
         self.fb_engine.start_mining(wallet, self.active_cores, thermal_mode=self.thermal_mode)
 
     def full_exit(self, _instance):
@@ -778,7 +605,9 @@ class LOTMinerApp(App):
             self._prev_srv_shares = new_shares
             self.mod_tickets.val_lbl.text = str(st.get("tickets_sent", 0))
             self.mod_shares.val_lbl.text = str(new_shares)
-            self.mod_blocks.val_lbl.text = str(st.get("btc_blocks_found", 0))
+            pool_name = str(st.get("active_pool", "OFFLINE")).split(":")[0]
+            blocks_cnt = int(st.get("btc_blocks_found", 0))
+            self.mod_blocks.val_lbl.text = f"{pool_name} ({blocks_cnt})" if srv_run else f"OFFLINE ({blocks_cnt})"
             self.mod_won.val_lbl.text = f"{st.get('won_lot', 0)} LOT"
             peers_cnt = int(st.get("peers_cnt", 0))
             self.node_btn.text = f"P2P:{peers_cnt + 1} [+]"
