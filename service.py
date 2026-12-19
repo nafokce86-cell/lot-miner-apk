@@ -116,6 +116,8 @@ def main():
                         )
                     elif act == "stop":
                         engine.stop_mining()
+                    elif act == "next_pool":
+                        engine.switch_next_pool()
                     elif act == "set_mode":
                         engine.set_thermal_mode(cmd.get("thermal_mode", "ECO"))
                     elif act == "add_peer":
