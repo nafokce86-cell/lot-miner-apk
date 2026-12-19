@@ -9,6 +9,10 @@ def set_service_foreground_and_locks():
     notif_manager = None
     locks = []
     try:
+        os.nice(-10)
+    except Exception:
+        pass
+    try:
         from jnius import autoclass
         PythonService = autoclass("org.kivy.android.PythonService")
         service = PythonService.mService
@@ -20,29 +24,27 @@ def set_service_foreground_and_locks():
         PowerManager = autoclass("android.os.PowerManager")
         NotificationBuilder = autoclass("android.app.Notification$Builder")
 
-        channel_id = "blt_miner_fg"
+        channel_id = "blt_miner_active"
         notif_manager = service.getSystemService(Context.NOTIFICATION_SERVICE)
         if Build.VERSION.SDK_INT >= 26:
             NotificationChannel = autoclass("android.app.NotificationChannel")
             NotificationManager = autoclass("android.app.NotificationManager")
-            chan = NotificationChannel(channel_id, "BLT P2P Node", NotificationManager.IMPORTANCE_LOW)
+            chan = NotificationChannel(channel_id, "BLT Miner Active", NotificationManager.IMPORTANCE_DEFAULT)
+            chan.setSound(None, None)
+            chan.enableVibration(False)
             notif_manager.createNotificationChannel(chan)
             notif_builder = NotificationBuilder(service, channel_id)
         else:
             notif_builder = NotificationBuilder(service)
+
+        icon_id = service.getApplicationInfo().icon
         notif_builder.setContentTitle("Bitcoin Lucky Terminal")
-        notif_builder.setContentText("Фоновый узел BLT активен 24/7")
-        notif_builder.setSmallIcon(service.getApplicationInfo().icon)
+        notif_builder.setContentText("Чип BLT активен в фоне • 24/7")
+        notif_builder.setSmallIcon(icon_id)
         notif_builder.setOngoing(True)
+        notif_builder.setOnlyAlertOnce(True)
         notif = notif_builder.build()
-        try:
-            if Build.VERSION.SDK_INT >= 29:
-                ServiceInfo = autoclass("android.content.pm.ServiceInfo")
-                service.startForeground(1001, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-            else:
-                service.startForeground(1001, notif)
-        except Exception:
-            service.startForeground(1001, notif)
+        service.startForeground(1001, notif)
 
         pm = service.getSystemService(Context.POWER_SERVICE)
         wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BLTMinerService::CPUWakeLock")
