@@ -93,6 +93,7 @@ def load_c_miner():
             ctypes.c_char_p,
             ctypes.c_uint32,
             ctypes.c_uint32,
+            ctypes.c_uint32,
             ctypes.POINTER(ctypes.c_uint32),
         ]
         lib.mine_batch.restype = ctypes.c_uint32
@@ -112,6 +113,12 @@ def diff_to_target(diff: float) -> int:
     if diff <= 0:
         return DIFF1_TARGET
     return int(DIFF1_TARGET / diff)
+
+def target_to_w7_thresh(target_int: int) -> int:
+    w7 = target_int >> 224
+    if w7 > 0xFFFFFFFF:
+        return 0xFFFFFFFF
+    return max(0, int(w7))
 
 def format_diff(val: float) -> str:
     if val <= 0:
@@ -262,7 +269,7 @@ class MinerEngine:
                     "prog": self.prog,
                     "ticket_ready": self.ticket_ready,
                     "last_ticket_prevhash": self.last_ticket_prevhash,
-                    "engine": "ARMv8 Crypto" if self.c_miner else "Python",
+                    "engine": "ARMv8 Crypto 4x" if self.c_miner else "Python",
                     "ts": time.time(),
                 }
             tmp = self.stats_file + ".tmp"
@@ -353,13 +360,14 @@ class MinerEngine:
             self.active_pool = pool_endpoint
             self.pool_difficulty = 1.0
             self.pool_target = diff_to_target(1.0)
-            eng = "ARMv8 Crypto" if self.c_miner else "Python"
+            eng = "ARMv8 Crypto 4x" if self.c_miner else "Python"
             self.log_text = f"Подключен: {pool_endpoint} | {eng}"
             self.prog = 0.05
             self.save_stats()
 
             if not self._send_pool_json({"id": 1, "method": "mining.subscribe", "params": [self.client_tag]}):
                 continue
+            self._send_pool_json({"id": 3, "method": "mining.suggest_difficulty", "params": [0.001]})
             if not self._send_pool_json({"id": 2, "method": "mining.authorize", "params": [self.worker_name, "x"]}):
                 continue
 
@@ -542,12 +550,16 @@ class MinerEngine:
 
             if self.c_miner:
                 remain = end_nonce - nonce
-                batch = min(1_000_000, remain)
+                batch = min(16_000_000, remain)
                 if batch <= 0:
                     nonce = end_nonce
                     continue
                 found_c.value = 0
-                step = self.c_miner.mine_batch(prefix, nonce, batch, ctypes.byref(found_c))
+                c_target = max(self.pool_target, diff_to_target(max(1.0, self.best_difficulty)))
+                if prevhash != self.last_ticket_prevhash:
+                    c_target = max(c_target, DIFF1_TARGET)
+                thresh_w7 = target_to_w7_thresh(c_target)
+                step = self.c_miner.mine_batch(prefix, nonce, batch, thresh_w7, ctypes.byref(found_c))
                 if step > 0:
                     win_nonce = found_c.value
                     header = prefix + struct.pack("<I", win_nonce)
@@ -559,7 +571,6 @@ class MinerEngine:
                     nonce += batch
                     with self.hash_lock:
                         self.total_hashes += batch
-                time.sleep(0.0001)
             else:
                 for _ in range(15000):
                     if not self.running or self.job_version != local_ver or tid >= self.effective_cores or nonce >= end_nonce:
