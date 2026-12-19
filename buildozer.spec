@@ -1,10 +1,10 @@
 [app]
-title = LOT Miner
-package.name = lotminer
+title = Bitcoin Lucky Terminal
+package.name = bltminer
 package.domain = org.lotnetwork
 source.dir = .
 source.include_exts = py,png,jpg,kv,atlas,json
-version = 1.4
+version = 1.5
 requirements = python3==3.11.6,hostpython3==3.11.6,kivy==2.3.0,pyjnius
 services = Minerservice:service.py:foreground
 orientation = portrait
