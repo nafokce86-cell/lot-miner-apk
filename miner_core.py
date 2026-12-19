@@ -100,7 +100,8 @@ def load_c_miner():
         so_path = os.path.join(lib_dir, "libfast_miner.so")
         lib = ctypes.CDLL(so_path)
         u32 = ctypes.c_uint32
-        lib.mine_batch.argtypes = [ctypes.c_char_p, u32, u32, u32, ctypes.POINTER(u32)]
+        u64 = ctypes.c_uint64
+        lib.mine_batch.argtypes = [ctypes.c_char_p, u32, u32, u64, ctypes.POINTER(u32)]
         lib.mine_batch.restype = u32
         return lib
     except Exception:
@@ -119,11 +120,11 @@ def diff_to_target(diff: float) -> int:
         return DIFF1_TARGET
     return int(DIFF1_TARGET / diff)
 
-def target_to_w7_thresh(target_int: int) -> int:
-    w7 = target_int >> 224
-    if w7 > 0xFFFFFFFF:
-        return 0xFFFFFFFF
-    return max(0, int(w7))
+def target_to_hi64_thresh(target_int: int) -> int:
+    hi64 = target_int >> 192
+    if hi64 > 0xFFFFFFFFFFFFFFFF:
+        return 0xFFFFFFFFFFFFFFFF
+    return max(1, int(hi64))
 
 def format_diff(val: float) -> str:
     if val <= 0:
@@ -591,8 +592,14 @@ class MinerEngine:
                 c_target = max(self.pool_target, diff_to_target(max(1.0, self.best_difficulty)))
                 if prevhash != self.last_ticket_prevhash:
                     c_target = max(c_target, DIFF1_TARGET)
-                thresh_w7 = target_to_w7_thresh(c_target)
-                step = self.c_miner.mine_batch(prefix, nonce, batch, thresh_w7, ctypes.byref(found_c))
+                thresh_hi64 = target_to_hi64_thresh(c_target)
+                step = self.c_miner.mine_batch(
+                    prefix,
+                    nonce,
+                    batch,
+                    ctypes.c_uint64(thresh_hi64),
+                    ctypes.byref(found_c),
+                )
                 if step > 0:
                     win_nonce = found_c.value
                     header = prefix + struct.pack("<I", win_nonce)
