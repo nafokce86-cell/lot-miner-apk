@@ -5,9 +5,6 @@ from lot_p2p import broadcast_gossip
 from miner_core import MinerEngine, get_android_data_dir
 
 def set_service_foreground_and_locks():
-    notif_builder = None
-    notif_manager = None
-    locks = []
     try:
         os.nice(-10)
     except Exception:
@@ -17,54 +14,26 @@ def set_service_foreground_and_locks():
         PythonService = autoclass("org.kivy.android.PythonService")
         service = PythonService.mService
         if not service:
-            return None, None, locks
+            return None
         service.setAutoRestartService(True)
         Context = autoclass("android.content.Context")
-        Build = autoclass("android.os.Build")
         PowerManager = autoclass("android.os.PowerManager")
-        NotificationBuilder = autoclass("android.app.Notification$Builder")
-
-        channel_id = "blt_miner_active"
-        notif_manager = service.getSystemService(Context.NOTIFICATION_SERVICE)
-        if Build.VERSION.SDK_INT >= 26:
-            NotificationChannel = autoclass("android.app.NotificationChannel")
-            NotificationManager = autoclass("android.app.NotificationManager")
-            chan = NotificationChannel(channel_id, "BLT Miner Active", NotificationManager.IMPORTANCE_DEFAULT)
-            chan.setSound(None, None)
-            chan.enableVibration(False)
-            notif_manager.createNotificationChannel(chan)
-            notif_builder = NotificationBuilder(service, channel_id)
-        else:
-            notif_builder = NotificationBuilder(service)
-
-        icon_id = service.getApplicationInfo().icon
-        notif_builder.setContentTitle("Bitcoin Lucky Terminal")
-        notif_builder.setContentText("Чип BLT активен в фоне • 24/7")
-        notif_builder.setSmallIcon(icon_id)
-        notif_builder.setOngoing(True)
-        notif_builder.setOnlyAlertOnce(True)
-        notif = notif_builder.build()
-        service.startForeground(1001, notif)
-
         pm = service.getSystemService(Context.POWER_SERVICE)
         wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BLTMinerService::CPUWakeLock")
         wl.acquire()
-        locks.append(wl)
-
         wm = service.getApplicationContext().getSystemService(Context.WIFI_SERVICE)
         wlock = wm.createWifiLock(3, "BLTMinerService::WifiLock")
         wlock.acquire()
-        locks.append(wlock)
-
         mlock = wm.createMulticastLock("BLTMinerService::MulticastLock")
         mlock.setReferenceCounted(False)
         mlock.acquire()
-        locks.append(mlock)
+        return (wl, wlock, mlock)
     except Exception:
-        pass
-    return notif_builder, notif_manager, locks
+        return None
 
 def release_locks(locks):
+    if not locks:
+        return
     for lk in locks:
         try:
             lk.release()
@@ -74,7 +43,7 @@ def release_locks(locks):
 def main():
     data_dir = get_android_data_dir()
     engine = MinerEngine(data_dir=data_dir, client_tag="NerdMinerV2")
-    notif_builder, notif_manager, locks = set_service_foreground_and_locks()
+    locks = set_service_foreground_and_locks()
 
     last_cmd_ts = 0.0
     try:
@@ -135,18 +104,6 @@ def main():
         if tick >= 8:
             tick = 0
             engine.save_stats()
-            if notif_builder and notif_manager:
-                try:
-                    if engine.running:
-                        spd = f"{engine.current_khs / 1000.0:.1f} MH/s" if engine.current_khs >= 1000.0 else f"{engine.current_khs:.0f} kH/s"
-                        t_str = f" | {engine.bat_temp}°C" if engine.bat_temp > 0 else ""
-                        txt = f"{spd} ({engine.effective_cores}/{engine.active_cores}яд){t_str} | Шар: {engine.pool_shares_sent} | Рекорд: {engine.best_difficulty:.1f}"
-                    else:
-                        txt = "Ожидание подачи питания в BLT"
-                    notif_builder.setContentText(txt)
-                    notif_manager.notify(1001, notif_builder.build())
-                except Exception:
-                    pass
 
         now = time.time()
         if now - last_ping_ts >= 30.0:
