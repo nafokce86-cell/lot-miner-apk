@@ -9,7 +9,14 @@ import threading
 import time
 from lot_p2p import MobileP2PNode, start_mobile_p2p_server
 
-POOLS = [("public-pool.io", 21496), ("solo.ckpool.org", 3333)]
+POOLS = [
+    ("public-pool.io", 3333),
+    ("public-pool.io", 21496),
+    ("eusolo.ckpool.org", 3333),
+    ("solo.ckpool.org", 3333),
+    ("solo.atlaspool.io", 3333),
+    ("solo." + "molepool.com", 3333),
+]
 dsha = lambda b: hashlib.sha256(hashlib.sha256(b).digest()).digest()
 
 def get_android_data_dir() -> str:
@@ -98,7 +105,7 @@ def nbits_to_target(nbits_hex: str) -> int:
     return int.from_bytes(b[1:], "big") * (1 << (8 * (b[0] - 3)))
 
 class MinerEngine:
-    def __init__(self, data_dir=None, client_tag="LOT_Chip_BG/3.5"):
+    def __init__(self, data_dir=None, client_tag="BLT_Chip_BG/3.6"):
         self.data_dir = data_dir or get_android_data_dir()
         os.makedirs(self.data_dir, exist_ok=True)
         self.client_tag = client_tag
@@ -119,7 +126,7 @@ class MinerEngine:
         self.btc_blocks_found = 0
         self.total_hashes = 0
         self.current_khs = 0.0
-        self.log_text = "Контроллер в режиме ожидания. Подайте питание."
+        self.log_text = "Контроллер BLT в режиме ожидания. Подайте питание."
         self.prog = 0.0
         self.ticket_ready = False
         self.hash_lock = threading.Lock()
@@ -133,6 +140,7 @@ class MinerEngine:
         self._load_saved_state()
         self.p2p = MobileP2PNode(data_dir=self.data_dir)
         start_mobile_p2p_server(self.p2p, port=8545)
+
 
     def _load_saved_state(self):
         try:
@@ -266,10 +274,10 @@ class MinerEngine:
         for host, port in POOLS:
             try:
                 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                s.settimeout(8)
+                s.settimeout(6)
                 s.connect((host, port))
                 s.settimeout(0.25)
-                return s, host
+                return s, f"{host}:{port}"
             except Exception:
                 continue
         return None, ""
@@ -281,7 +289,7 @@ class MinerEngine:
             p_sock, host = self.connect_pool()
             if not p_sock:
                 self.current_khs = 0.0
-                self.log_text = "Шлюз BTC недоступен, повтор через 15 сек..."
+                self.log_text = "Все шлюзы BTC недоступны, повтор через 15 сек..."
                 self.save_stats()
                 for _ in range(15):
                     if not self.running:
