@@ -67,7 +67,28 @@ static inline uint32_t load_be32(const uint8_t *p) {
     return __builtin_bswap32(v);
 }
 
-uint32_t mine_batch(const uint8_t header76[76], uint32_t start_nonce, uint32_t count, uint32_t *found_nonce) {
+static inline int check_one_nonce(
+    uint32x4_t ms0, uint32x4_t ms1,
+    uint32_t t0, uint32_t t1, uint32_t t2, uint32_t nonce,
+    uint32x4_t iv0, uint32x4_t iv1,
+    uint32x4_t tail_w1, uint32x4_t tail_w2, uint32x4_t tail_w3,
+    uint32x4_t blk2_w2, uint32x4_t blk2_w3,
+    uint32_t thresh_w7
+) {
+    uint32x4_t st1_0 = ms0;
+    uint32x4_t st1_1 = ms1;
+    uint32x4_t tail_w0 = {t0, t1, t2, __builtin_bswap32(nonce)};
+    sha256_transform_vec(&st1_0, &st1_1, tail_w0, tail_w1, tail_w2, tail_w3);
+
+    uint32x4_t st2_0 = iv0;
+    uint32x4_t st2_1 = iv1;
+    sha256_transform_vec(&st2_0, &st2_1, st1_0, st1_1, blk2_w2, blk2_w3);
+
+    uint32_t w7 = __builtin_bswap32(vgetq_lane_u32(st2_1, 3));
+    return (w7 <= thresh_w7);
+}
+
+uint32_t mine_batch(const uint8_t header76[76], uint32_t start_nonce, uint32_t count, uint32_t thresh_w7, uint32_t *found_nonce) {
     uint32x4_t ms0 = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au};
     uint32x4_t ms1 = {0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
 
@@ -89,20 +110,30 @@ uint32_t mine_batch(const uint8_t header76[76], uint32_t start_nonce, uint32_t c
     const uint32x4_t blk2_w2 = {0x80000000u, 0u, 0u, 0u};
     const uint32x4_t blk2_w3 = {0u, 0u, 0u, 256u};
 
-    for (uint32_t i = 0; i < count; i++) {
-        uint32_t nonce = start_nonce + i;
-        uint32x4_t st1_0 = ms0;
-        uint32x4_t st1_1 = ms1;
-        uint32x4_t tail_w0 = {t0, t1, t2, __builtin_bswap32(nonce)};
-        sha256_transform_vec(&st1_0, &st1_1, tail_w0, tail_w1, tail_w2, tail_w3);
-
-        uint32x4_t st2_0 = iv0;
-        uint32x4_t st2_1 = iv1;
-        sha256_transform_vec(&st2_0, &st2_1, st1_0, st1_1, blk2_w2, blk2_w3);
-
-        uint32_t w7 = __builtin_bswap32(vgetq_lane_u32(st2_1, 3));
-        if ((w7 & 0xffff0000u) == 0) {
-            *found_nonce = nonce;
+    uint32_t i = 0;
+    for (; i + 4 <= count; i += 4) {
+        uint32_t n0 = start_nonce + i;
+        if (check_one_nonce(ms0, ms1, t0, t1, t2, n0,     iv0, iv1, tail_w1, tail_w2, tail_w3, blk2_w2, blk2_w3, thresh_w7)) {
+            *found_nonce = n0;
+            return i + 1;
+        }
+        if (check_one_nonce(ms0, ms1, t0, t1, t2, n0 + 1, iv0, iv1, tail_w1, tail_w2, tail_w3, blk2_w2, blk2_w3, thresh_w7)) {
+            *found_nonce = n0 + 1;
+            return i + 2;
+        }
+        if (check_one_nonce(ms0, ms1, t0, t1, t2, n0 + 2, iv0, iv1, tail_w1, tail_w2, tail_w3, blk2_w2, blk2_w3, thresh_w7)) {
+            *found_nonce = n0 + 2;
+            return i + 3;
+        }
+        if (check_one_nonce(ms0, ms1, t0, t1, t2, n0 + 3, iv0, iv1, tail_w1, tail_w2, tail_w3, blk2_w2, blk2_w3, thresh_w7)) {
+            *found_nonce = n0 + 3;
+            return i + 4;
+        }
+    }
+    for (; i < count; i++) {
+        uint32_t n = start_nonce + i;
+        if (check_one_nonce(ms0, ms1, t0, t1, t2, n, iv0, iv1, tail_w1, tail_w2, tail_w3, blk2_w2, blk2_w3, thresh_w7)) {
+            *found_nonce = n;
             return i + 1;
         }
     }
