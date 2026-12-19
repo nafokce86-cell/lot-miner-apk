@@ -171,6 +171,7 @@ class CryptoChipWidget(Widget):
         super().__init__(**kwargs)
         self.active = False
         self.paused = False
+        self.farm_fps = False
         self.active_cores = 4
         self.t = 0.0
         self.share_flash = 0.0
@@ -178,7 +179,16 @@ class CryptoChipWidget(Widget):
         self.pwr_pulses = []
         self.spawn_timer = 0.0
         self.pwr_timer = 0.0
-        Clock.schedule_interval(self._step, 1.0 / 30.0)
+        self._fps_ev = Clock.schedule_interval(self._step, 1.0 / 15.0)
+
+    def set_farm_fps(self, is_farm: bool):
+        if self.farm_fps == is_farm:
+            return
+        self.farm_fps = is_farm
+        if self._fps_ev:
+            self._fps_ev.cancel()
+        interval = (1.0 / 5.0) if is_farm else (1.0 / 15.0)
+        self._fps_ev = Clock.schedule_interval(self._step, interval)
 
     def trigger_share_wave(self):
         self.share_flash = 1.0
@@ -238,8 +248,8 @@ class CryptoChipWidget(Widget):
         pin_w = dp(8.5)
         btn_top_y = dp(72)
         self.spawn_timer += dt
-        rate = 0.08 if self.active else 0.40
-        if self.spawn_timer >= rate and len(self.pulses) < 40:
+        rate = 0.14 if self.active else 0.45
+        if self.spawn_timer >= rate and len(self.pulses) < 30:
             self.spawn_timer = 0.0
             self.pulses.append({
                 "side": random.randint(0, 3),
@@ -250,7 +260,7 @@ class CryptoChipWidget(Widget):
             })
         if self.active:
             self.pwr_timer += dt
-            if self.pwr_timer >= 0.22 and len(self.pwr_pulses) < 12:
+            if self.pwr_timer >= 0.25 and len(self.pwr_pulses) < 10:
                 self.pwr_timer = 0.0
                 self.pwr_pulses.append({"lane": random.choice([-1, 1]), "prog": 0.0})
 
@@ -415,7 +425,6 @@ class RoundProgress(Widget):
         self._fg.pos = self.pos
         self._fg.size = (self.width * self.value, self.height)
 
-
 class PowerSupplyButton(ButtonBehavior, InstrumentPanel):
     def __init__(self, **kwargs):
         super().__init__(
@@ -480,6 +489,7 @@ class LOTMinerApp(App):
         root = FloatLayout()
         self.chip_widget = CryptoChipWidget()
         self.chip_widget.active_cores = self.active_cores
+        self.chip_widget.set_farm_fps(self.thermal_mode == "FARM")
         root.add_widget(self.chip_widget)
         screen = BoxLayout(orientation="vertical", padding=[dp(11), dp(8), dp(11), dp(8)], spacing=dp(5))
         rack = BoxLayout(orientation="vertical", size_hint_y=None, height=dp(82), spacing=dp(4))
@@ -608,16 +618,18 @@ class LOTMinerApp(App):
 
     def toggle_thermal_mode(self, _instance):
         self.thermal_mode = "FARM" if self.thermal_mode == "ECO" else "ECO"
-        if self.thermal_mode == "FARM":
+        is_farm = self.thermal_mode == "FARM"
+        self.chip_widget.set_farm_fps(is_farm)
+        if is_farm:
             self.mode_btn.text = "FARM"
             self.mode_btn.color = (0.98, 0.45, 0.22, 1)
             self.mode_btn.background_color = (0.24, 0.11, 0.06, 0.96)
-            desc = "ФЕРМА (без лимита АКБ, порог 48°C)"
+            desc = "ФЕРМА (без лимита АКБ, порог 48°C, 5 FPS)"
         else:
             self.mode_btn.text = "ECO"
             self.mode_btn.color = (0.35, 0.92, 0.62, 1)
             self.mode_btn.background_color = (0.07, 0.20, 0.14, 0.96)
-            desc = "СМАРТФОН (порог 41°C и АКБ >20%)"
+            desc = "СМАРТФОН (порог 41°C и АКБ >20%, 15 FPS)"
         self.save_cfg(self.addr_input.text.strip(), self.running)
         self.send_service_cmd({"action": "set_mode", "thermal_mode": self.thermal_mode})
         if self.fb_engine:
@@ -745,7 +757,7 @@ class LOTMinerApp(App):
         except Exception:
             pass
         if self.fb_engine is None:
-            self.fb_engine = MinerEngine(data_dir=get_android_data_dir(), client_tag="BLT_Chip_HW/3.5")
+            self.fb_engine = MinerEngine(data_dir=get_android_data_dir(), client_tag="BLT_Chip_HW/3.7")
         self.fb_engine.start_mining(wallet, self.active_cores, thermal_mode=self.thermal_mode)
 
     def full_exit(self, _instance):
