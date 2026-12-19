@@ -19,7 +19,6 @@ POOLS = [
 DIFF1_TARGET = 0x00000000FFFF0000000000000000000000000000000000000000000000000000
 dsha = lambda b: hashlib.sha256(hashlib.sha256(b).digest()).digest()
 
-
 def get_android_data_dir() -> str:
     try:
         from jnius import autoclass
@@ -41,7 +40,6 @@ def get_android_data_dir() -> str:
     base = os.path.abspath(".")
     os.makedirs(base, exist_ok=True)
     return base
-
 
 def get_battery_telemetry():
     try:
@@ -76,7 +74,6 @@ def get_battery_telemetry():
     except Exception:
         return 0.0, 100, True
 
-
 def load_c_miner():
     try:
         from jnius import autoclass
@@ -103,22 +100,18 @@ def load_c_miner():
     except Exception:
         return None
 
-
 def swap32_hex(h: str) -> bytes:
     b = bytes.fromhex(h)
     return b"".join(b[i:i + 4][::-1] for i in range(0, len(b), 4))
-
 
 def nbits_to_target(nbits_hex: str) -> int:
     b = bytes.fromhex(nbits_hex)
     return int.from_bytes(b[1:], "big") * (1 << (8 * (b[0] - 3)))
 
-
 def diff_to_target(diff: float) -> int:
     if diff <= 0:
         return DIFF1_TARGET
     return int(DIFF1_TARGET / diff)
-
 
 def format_diff(val: float) -> str:
     if val <= 0:
@@ -436,8 +429,17 @@ class MinerEngine:
                             self.prog = 0.08
                             self.save_stats()
                     elif msg.get("id") == 4:
-                        if msg.get("result") is True and self.thermal_state == "OK":
-                            self.log_text = f"[{pool_endpoint}] Шара принята (всего: {self.pool_shares_sent})"
+                        if msg.get("result") is True:
+                            with self.hash_lock:
+                                self.pool_shares_sent += 1
+                                total_ok = self.pool_shares_sent
+                            if self.thermal_state == "OK":
+                                self.log_text = f"[{pool_endpoint}] Шара принята! (всего: {total_ok})"
+                            self.save_stats()
+                        else:
+                            err = msg.get("error")
+                            if self.thermal_state == "OK":
+                                self.log_text = f"[{pool_endpoint}] Отказ пула: {err}"
 
             with self.sock_lock:
                 if self.pool_sock:
@@ -470,14 +472,12 @@ class MinerEngine:
                 self.log_text = f"БЛОК BITCOIN ДОБЫТ на {self.active_pool}!"
             elif is_new_record:
                 self.log_text = f"НОВЫЙ РЕКОРД СЛОЖНОСТИ: {format_diff(share_diff)}"
-            if is_pool_share:
-                self.pool_shares_sent += 1
             if prevhash != self.last_ticket_prevhash:
                 self.last_ticket_prevhash = prevhash
                 send_ticket = True
 
         if is_pool_share or is_btc_block:
-            n_hex = struct.pack("<I", win_nonce).hex()
+            n_hex = f"{win_nonce:08x}"
             self._send_pool_json({
                 "id": 4,
                 "method": "mining.submit",
