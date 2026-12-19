@@ -383,10 +383,13 @@ class MinerEngine:
                     self.update_thermal_guard()
                     with self.hash_lock:
                         cur_h = self.total_hashes
-                    kh = ((cur_h - last_hashes) / (now - t0)) / 1000.0
+                    raw_kh = ((cur_h - last_hashes) / (now - t0)) / 1000.0
                     last_hashes = cur_h
                     t0 = now
-                    self.current_khs = kh
+                    if self.current_khs <= 0.0 or raw_kh <= 0.0:
+                        self.current_khs = raw_kh
+                    else:
+                        self.current_khs = self.current_khs * 0.72 + raw_kh * 0.28
                     job = self.current_job
                     self.ticket_ready = bool(job and job[1] == self.last_ticket_prevhash)
                     self.prog = 1.0 if self.ticket_ready else min(0.95, (cur_h % 2_000_000) / 2_000_000.0)
@@ -550,7 +553,7 @@ class MinerEngine:
 
             if self.c_miner:
                 remain = end_nonce - nonce
-                batch = min(16_000_000, remain)
+                batch = min(8_000_000, remain)
                 if batch <= 0:
                     nonce = end_nonce
                     continue
