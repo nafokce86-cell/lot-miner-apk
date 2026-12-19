@@ -105,7 +105,7 @@ def nbits_to_target(nbits_hex: str) -> int:
     return int.from_bytes(b[1:], "big") * (1 << (8 * (b[0] - 3)))
 
 class MinerEngine:
-    def __init__(self, data_dir=None, client_tag="BLT_Chip_BG/3.6"):
+    def __init__(self, data_dir=None, client_tag="BLT_Chip_BG/3.7"):
         self.data_dir = data_dir or get_android_data_dir()
         os.makedirs(self.data_dir, exist_ok=True)
         self.client_tag = client_tag
@@ -140,7 +140,6 @@ class MinerEngine:
         self._load_saved_state()
         self.p2p = MobileP2PNode(data_dir=self.data_dir)
         start_mobile_p2p_server(self.p2p, port=8545)
-
 
     def _load_saved_state(self):
         try:
@@ -417,7 +416,7 @@ class MinerEngine:
                 prefix = bytes.fromhex(ver)[::-1] + swap32_hex(prevhash) + merkle + bytes.fromhex(ntime)[::-1] + bytes.fromhex(nbits)[::-1]
                 nonce = tid * 500_000_000
             if self.c_miner:
-                batch = 1000000
+                batch = 4000000
                 found_c.value = 0
                 step = self.c_miner.mine_batch(prefix, nonce, batch, ctypes.byref(found_c))
                 if step > 0:
@@ -431,7 +430,6 @@ class MinerEngine:
                     nonce = (nonce + batch) & 0xffffffff
                     with self.hash_lock:
                         self.total_hashes += batch
-                time.sleep(0.0001)
             else:
                 for _ in range(15000):
                     if not self.running or self.job_version != local_ver or tid >= self.effective_cores:
