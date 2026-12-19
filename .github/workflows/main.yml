@@ -26,11 +26,14 @@ jobs:
       - name: Fix Buildozer build-tools version
         run: python3 -c "import buildozer.targets.android as a, pathlib; p = pathlib.Path(a.__file__); p.write_text(p.read_text().replace('sorted(available_v_build_tools)[-1]', '__import__(\"packaging.version\").version.Version(\"33.0.2\")'))"
 
-      - name: Compile native SHA256 C accelerator
+      - name: Compile native SHA256 CPU & Vulkan GPU accelerators
         run: |
           mkdir -p libs/arm64-v8a
-          apt-get update && apt-get install -y clang lld
+          apt-get update && apt-get install -y clang lld glslang-tools
+          glslangValidator -V sha256.comp -o sha256.spv
           clang -target aarch64-linux-android24 -march=armv8-a+crypto -O3 -ffreestanding -nostdlib -nostartfiles -shared -fPIC fast_miner.c -o libs/arm64-v8a/libfast_miner.so
+          NDK_SYSROOT=$(find /home/user/.buildozer /root/.buildozer -path "*/toolchains/llvm/prebuilt/linux-x86_64/sysroot" 2>/dev/null | head -n 1)
+          clang --target=aarch64-linux-android24 --sysroot="$NDK_SYSROOT" -O3 -shared -fPIC vulkan_miner.c -ldl -o libs/arm64-v8a/libvulkan_miner.so
 
       - name: Build APK
         run: |
