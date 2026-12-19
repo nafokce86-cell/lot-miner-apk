@@ -1,0 +1,99 @@
+#version 450
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Params {
+    uint ms0[4];
+    uint ms1[4];
+    uint t0;
+    uint t1;
+    uint t2;
+    uint start_nonce;
+    uint thresh_w7;
+    uint K[64];
+};
+
+layout(std430, binding = 1) buffer Result {
+    uint found_flag;
+    uint found_nonce;
+};
+
+uint rotr(uint x, uint n) {
+    return (x >> n) | (x << (32u - n));
+}
+
+uint bswap32(uint x) {
+    return ((x & 0x000000FFu) << 24) |
+           ((x & 0x0000FF00u) << 8)  |
+           ((x & 0x00FF0000u) >> 8)  |
+           ((x & 0xFF000000u) >> 24);
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint nonce = start_nonce + gid;
+
+    uint w[64];
+    w[0] = t0;
+    w[1] = t1;
+    w[2] = t2;
+    w[3] = bswap32(nonce);
+    w[4] = 0x80000000u;
+    for (int i = 5; i < 15; i++) w[i] = 0u;
+    w[15] = 640u;
+
+    for (int i = 16; i < 64; i++) {
+        uint s0 = rotr(w[i - 15], 7u) ^ rotr(w[i - 15], 18u) ^ (w[i - 15] >> 3u);
+        uint s1 = rotr(w[i - 2], 17u) ^ rotr(w[i - 2], 19u) ^ (w[i - 2] >> 10u);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+
+    uint a = ms0[0], b = ms0[1], c = ms0[2], d = ms0[3];
+    uint e = ms1[0], f = ms1[1], g = ms1[2], h = ms1[3];
+
+    for (int i = 0; i < 64; i++) {
+        uint S1 = rotr(e, 6u) ^ rotr(e, 11u) ^ rotr(e, 25u);
+        uint ch = (e & f) ^ ((~e) & g);
+        uint temp1 = h + S1 + ch + K[i] + w[i];
+        uint S0 = rotr(a, 2u) ^ rotr(a, 13u) ^ rotr(a, 22u);
+        uint maj = (a & b) ^ (a & c) ^ (b & c);
+        uint temp2 = S0 + maj;
+        h = g; g = f; f = e; e = d + temp1;
+        d = c; c = b; b = a; a = temp1 + temp2;
+    }
+
+    w[0] = ms0[0] + a; w[1] = ms0[1] + b; w[2] = ms0[2] + c; w[3] = ms0[3] + d;
+    w[4] = ms1[0] + e; w[5] = ms1[1] + f; w[6] = ms1[2] + g; w[7] = ms1[3] + h;
+    w[8] = 0x80000000u;
+    for (int i = 9; i < 15; i++) w[i] = 0u;
+    w[15] = 256u;
+
+    for (int i = 16; i < 61; i++) {
+        uint s0 = rotr(w[i - 15], 7u) ^ rotr(w[i - 15], 18u) ^ (w[i - 15] >> 3u);
+        uint s1 = rotr(w[i - 2], 17u) ^ rotr(w[i - 2], 19u) ^ (w[i - 2] >> 10u);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+
+    a = 0x6a09e667u; b = 0xbb67ae85u; c = 0x3c6ef372u; d = 0xa54ff53au;
+    e = 0x510e527fu; f = 0x9b05688cu; g = 0x1f83d9abu; h = 0x5be0cd19u;
+
+    for (int i = 0; i < 60; i++) {
+        uint S1 = rotr(e, 6u) ^ rotr(e, 11u) ^ rotr(e, 25u);
+        uint ch = (e & f) ^ ((~e) & g);
+        uint temp1 = h + S1 + ch + K[i] + w[i];
+        uint S0 = rotr(a, 2u) ^ rotr(a, 13u) ^ rotr(a, 22u);
+        uint maj = (a & b) ^ (a & c) ^ (b & c);
+        uint temp2 = S0 + maj;
+        h = g; g = f; f = e; e = d + temp1;
+        d = c; c = b; b = a; a = temp1 + temp2;
+    }
+
+    uint S1_60 = rotr(e, 6u) ^ rotr(e, 11u) ^ rotr(e, 25u);
+    uint ch_60 = (e & f) ^ ((~e) & g);
+    uint w7 = bswap32((h + S1_60 + ch_60 + K[60] + w[60]) + 0x5be0cd19u);
+
+    if (w7 <= thresh_w7) {
+        if (atomicExchange(found_flag, 1u) == 0u) {
+            found_nonce = nonce;
+        }
+    }
+}
