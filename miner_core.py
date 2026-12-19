@@ -132,7 +132,9 @@ def format_diff(val: float) -> str:
     for suffix, div in (("T", 1e12), ("G", 1e9), ("M", 1e6), ("K", 1e3)):
         if val >= div:
             return f"{val / div:.2f}{suffix}"
-    return f"{val:.1f}"
+    if val >= 1.0:
+        return f"{val:.2f}"
+    return f"{val:.4f}"
 
 class MinerEngine:
     def __init__(self, data_dir=None, client_tag="NerdMinerV2"):
@@ -589,9 +591,7 @@ class MinerEngine:
                     nonce = end_nonce
                     continue
                 found_c.value = 0
-                c_target = max(self.pool_target, diff_to_target(max(1.0, self.best_difficulty)))
-                if prevhash != self.last_ticket_prevhash:
-                    c_target = max(c_target, DIFF1_TARGET)
+                c_target = self.pool_target
                 thresh_hi64 = target_to_hi64_thresh(c_target)
                 step = self.c_miner.mine_batch(
                     prefix,
@@ -617,8 +617,7 @@ class MinerEngine:
                         break
                     nonce += 1
                     header = prefix + struct.pack("<I", nonce)
-                    h = dsha(header)[::-1]
-                    if h[0] == 0 and h[1] == 0:
+                    if int.from_bytes(dsha(header)[::-1], "big") <= self.pool_target:
                         self._on_share_found(prevhash, header, nonce, btc_target, job_id, en2, ntime)
                 with self.hash_lock:
                     self.total_hashes += 15000
