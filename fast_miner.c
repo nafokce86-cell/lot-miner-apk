@@ -92,7 +92,7 @@ static inline uint32_t sha256_second_w7(
     uint32_t S1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
     uint32_t ch = (e & f) ^ ((~e) & g);
     uint32_t temp1 = h + S1 + ch + 0x90befffau + w60;
-    return __builtin_bswap32(temp1 + 0x5be0cd19u);
+    return (temp1 + 0x5be0cd19u);
 }
 
 static inline uint32_t load_be32(const uint8_t *p) {
