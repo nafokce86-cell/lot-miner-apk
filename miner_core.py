@@ -150,15 +150,28 @@ def load_gpu_miner():
     try:
         lib_dir = _get_native_lib_dir()
         if not lib_dir:
-            return None
+            return None, "NO_LIBDIR"
         so_path = os.path.join(lib_dir, "libvulkan_miner.so")
-        spv_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sha256.spv")
-        if not (os.path.exists(so_path) and os.path.exists(spv_path)):
-            return None
+        if not os.path.exists(so_path):
+            return None, "NO_SO"
+
+        data_dir = get_android_data_dir()
+        candidates = [
+            "sha256.spv",
+            os.path.join(os.getcwd(), "sha256.spv"),
+            os.path.join(data_dir, "sha256.spv"),
+            os.path.join(data_dir, "app", "sha256.spv"),
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "sha256.spv"),
+        ]
+        spv_path = next((p for p in candidates if os.path.exists(p)), None)
+        if not spv_path:
+            return None, "NO_SPV"
+
         with open(spv_path, "rb") as f:
             spv_bytes = f.read()
         if not spv_bytes:
-            return None
+            return None, "EMPTY_SPV"
+
         lib = ctypes.CDLL(so_path)
         lib.gpu_prepare.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
         lib.gpu_prepare.restype = ctypes.c_int
@@ -175,10 +188,10 @@ def load_gpu_miner():
         ]
         lib.gpu_mine_batch.restype = ctypes.c_uint32
         if lib.gpu_prepare(spv_bytes, len(spv_bytes)) == 1:
-            return lib
-    except Exception:
-        pass
-    return None
+            return lib, "READY"
+        return None, "VK_INIT_FAIL"
+    except Exception as e:
+        return None, f"ERR:{str(e)[:12]}"
 
 def swap32_hex(h: str) -> bytes:
     b = bytes.fromhex(h)
@@ -226,7 +239,7 @@ class MinerEngine:
         self.bat_plugged = True
         self.thermal_state = "OK"
         self.gpu_active = False
-        self.gpu_throttle_ms = 0.002
+        self.gpu_throttle_ms = 0.008
         self.tickets_sent = 0
         self.shares_found = 0
         self.pool_shares_sent = 0
@@ -249,7 +262,7 @@ class MinerEngine:
         self.pool_sock = None
         self.last_ticket_prevhash = ""
         self.c_miner = load_c_miner()
-        self.gpu_miner = load_gpu_miner()
+        self.gpu_miner, self.gpu_status = load_gpu_miner()
         self._load_saved_state()
         self.p2p = MobileP2PNode(data_dir=self.data_dir)
         start_mobile_p2p_server(self.p2p, port=8545)
@@ -280,18 +293,18 @@ class MinerEngine:
         if self.gpu_miner is None:
             self.gpu_active = False
         elif mode == "FARM":
-            if temp_c >= 44.5 or (not self.gpu_active and temp_c > 40.5):
+            if temp_c >= 42.0 or (not self.gpu_active and temp_c > 38.5):
                 self.gpu_active = False
             else:
                 self.gpu_active = True
-                self.gpu_throttle_ms = 0.010 if temp_c >= 42.5 else 0.002
+                self.gpu_throttle_ms = 0.016 if temp_c >= 40.0 else 0.008
         else:
-            power_ok = plugged or (pct > 40)
-            if (not power_ok) or temp_c >= 39.5 or (not self.gpu_active and temp_c > 35.5):
+            power_ok = plugged or (pct > 45)
+            if (not power_ok) or temp_c >= 38.5 or (not self.gpu_active and temp_c > 35.0):
                 self.gpu_active = False
             else:
                 self.gpu_active = True
-                self.gpu_throttle_ms = 0.012 if temp_c >= 38.0 else 0.004
+                self.gpu_throttle_ms = 0.018 if temp_c >= 36.5 else 0.010
 
         if mode == "FARM":
             if temp_c >= 51.0 or (self.thermal_state == "PAUSE" and temp_c > 43.0):
@@ -334,7 +347,7 @@ class MinerEngine:
                 cd_until = int(acc.get("cooldown_until_btc", 0)) if acc else 0
                 btc_h = int(self.p2p.last_btc_height)
                 recent_tk = list(self.p2p.recent_tickets[:8])
-            eng_tag = "CPU+GPU Vulkan" if self.gpu_active else ("ARMv8 Crypto" if self.c_miner else "Python")
+            eng_tag = "CPU+GPU" if self.gpu_active else f"CPU ({self.gpu_status})"
             with self.hash_lock:
                 data = {
                     "running": self.running,
@@ -345,6 +358,7 @@ class MinerEngine:
                     "thermal_mode": self.thermal_mode,
                     "thermal_state": self.thermal_state,
                     "gpu_active": self.gpu_active,
+                    "gpu_status": self.gpu_status,
                     "bat_temp": self.bat_temp,
                     "bat_pct": self.bat_pct,
                     "bat_plugged": self.bat_plugged,
@@ -464,7 +478,7 @@ class MinerEngine:
             self.active_pool = pool_endpoint
             self.pool_difficulty = 1.0
             self.pool_target = diff_to_target(1.0)
-            eng = "CPU+GPU Vulkan" if self.gpu_active else ("ARMv8 Crypto" if self.c_miner else "Python")
+            eng = "CPU+GPU" if self.gpu_active else f"CPU ({self.gpu_status})"
             self.log_text = f"Подключен: {pool_endpoint} | {eng}"
             self.prog = 0.05
             self.save_stats()
@@ -659,7 +673,7 @@ class MinerEngine:
 
             if self.c_miner:
                 remain = end_nonce - nonce
-                batch = min(8_000_000, remain)
+                batch = min(16_000_000, remain)
                 if batch <= 0:
                     nonce = end_nonce
                     continue
@@ -703,7 +717,7 @@ class MinerEngine:
         job_id = prevhash = en2 = ntime = ""
         nonce = 0
         found_gpu = ctypes.c_uint32(0)
-        groups = 4096
+        groups = 2048
         batch_hashes = groups * 64
 
         while self.running:
