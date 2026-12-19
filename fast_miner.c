@@ -58,7 +58,7 @@ static inline void sha256_hw(uint32_t st[8], const uint32_t blk[16]) {
     vst1q_u32(&st[4], vaddq_u32(s1, i1));
 }
 
-static inline int sha256_pass2_check(uint32x4_t w0, uint32x4_t w1, uint32x4_t c_w2, uint32x4_t c_w3) {
+static inline int sha256_pass2_check(uint32x4_t w0, uint32x4_t w1, uint32x4_t c_w2, uint32x4_t c_w3, uint64_t target_hi64) {
     uint32x4_t s0 = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au};
     uint32x4_t s1 = {0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
     uint32x4_t w2 = c_w2;
@@ -72,13 +72,13 @@ static inline int sha256_pass2_check(uint32x4_t w0, uint32x4_t w1, uint32x4_t c_
     M4(w0, w1, w2, w3); R4(s0, s1, w0, 48); M4(w1, w2, w3, w0); R4(s0, s1, w1, 52);
     M4(w2, w3, w0, w1); R4(s0, s1, w2, 56); M4(w3, w0, w1, w2); R4(s0, s1, w3, 60);
 
-    uint32_t last_word = vgetq_lane_u32(s1, 3) + 0x5be0cd19u;
-    uint32_t w = bswap32(last_word);
-    const uint8_t *b = (const uint8_t *)&w;
-    return (b[3] == 0 && b[2] == 0 && b[1] < 16);
+    uint32_t hi32 = bswap32(vgetq_lane_u32(s1, 3) + 0x5be0cd19u);
+    uint32_t lo32 = bswap32(vgetq_lane_u32(s1, 2) + 0x1f83d9abu);
+    uint64_t h64 = ((uint64_t)hi32 << 32) | (uint64_t)lo32;
+    return (h64 <= target_hi64);
 }
 
-uint32_t mine_batch(const uint8_t header76[76], uint32_t start_nonce, uint32_t count, uint32_t *found_nonce) {
+uint32_t mine_batch(const uint8_t header76[76], uint32_t start_nonce, uint32_t count, uint64_t target_hi64, uint32_t *found_nonce) {
     uint32_t mid[8] = {
         0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
         0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
@@ -125,10 +125,10 @@ uint32_t mine_batch(const uint8_t header76[76], uint32_t start_nonce, uint32_t c
         sha256_hw(sA, blkA); sha256_hw(sB, blkB);
         sha256_hw(sC, blkC); sha256_hw(sD, blkD);
 
-        if (sha256_pass2_check(vld1q_u32(&sA[0]), vld1q_u32(&sA[4]), c_w2, c_w3)) { *found_nonce = n0; return i + 1; }
-        if (sha256_pass2_check(vld1q_u32(&sB[0]), vld1q_u32(&sB[4]), c_w2, c_w3)) { *found_nonce = n1; return i + 2; }
-        if (sha256_pass2_check(vld1q_u32(&sC[0]), vld1q_u32(&sC[4]), c_w2, c_w3)) { *found_nonce = n2; return i + 3; }
-        if (sha256_pass2_check(vld1q_u32(&sD[0]), vld1q_u32(&sD[4]), c_w2, c_w3)) { *found_nonce = n3; return i + 4; }
+        if (sha256_pass2_check(vld1q_u32(&sA[0]), vld1q_u32(&sA[4]), c_w2, c_w3, target_hi64)) { *found_nonce = n0; return i + 1; }
+        if (sha256_pass2_check(vld1q_u32(&sB[0]), vld1q_u32(&sB[4]), c_w2, c_w3, target_hi64)) { *found_nonce = n1; return i + 2; }
+        if (sha256_pass2_check(vld1q_u32(&sC[0]), vld1q_u32(&sC[4]), c_w2, c_w3, target_hi64)) { *found_nonce = n2; return i + 3; }
+        if (sha256_pass2_check(vld1q_u32(&sD[0]), vld1q_u32(&sD[4]), c_w2, c_w3, target_hi64)) { *found_nonce = n3; return i + 4; }
     }
     for (; i < count; i++) {
         uint32_t n0 = start_nonce + i;
@@ -136,7 +136,7 @@ uint32_t mine_batch(const uint8_t header76[76], uint32_t start_nonce, uint32_t c
         vst1q_u32(&sA[0], m0); vst1q_u32(&sA[4], m1);
         blkA[3] = bswap32(n0);
         sha256_hw(sA, blkA);
-        if (sha256_pass2_check(vld1q_u32(&sA[0]), vld1q_u32(&sA[4]), c_w2, c_w3)) { *found_nonce = n0; return i + 1; }
+        if (sha256_pass2_check(vld1q_u32(&sA[0]), vld1q_u32(&sA[4]), c_w2, c_w3, target_hi64)) { *found_nonce = n0; return i + 1; }
     }
     return 0;
 }
