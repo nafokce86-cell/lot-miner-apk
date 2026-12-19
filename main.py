@@ -24,7 +24,7 @@ from kivy.uix.widget import Widget
 from lot_p2p import get_local_ip
 from miner_core import MinerEngine, get_android_data_dir
 
-Window.clearcolor = (0.042, 0.048, 0.060, 1)
+Window.clearcolor = (0.032, 0.038, 0.048, 1)
 Window.softinput_mode = "below_target"
 
 def _btc_sdf(nx, ny):
@@ -71,6 +71,7 @@ def build_hq_btc_textures():
     sz = 192
     glyph_buf = bytearray(sz * sz * 4)
     glow_buf = bytearray(sz * sz * 4)
+    die_buf = bytearray(96 * 96 * 4)
     inv = 2.0 / (sz - 1)
     for y in range(sz):
         ny = y * inv - 1.0
@@ -79,26 +80,40 @@ def build_hq_btc_textures():
             sd = _btc_sdf(nx, ny)
             idx = (y * sz + x) * 4
             dist_out = max(0.0, sd)
-            g_val = math.exp(-dist_out * 9.5) * max(0.0, 1.0 - dist_out * 1.45)
+            g_val = math.exp(-dist_out * 9.0) * max(0.0, 1.0 - dist_out * 1.40)
             glow_buf[idx] = 255
-            glow_buf[idx + 1] = 165
-            glow_buf[idx + 2] = 38
-            glow_buf[idx + 3] = int(min(255, 210 * g_val))
+            glow_buf[idx + 1] = 172
+            glow_buf[idx + 2] = 44
+            glow_buf[idx + 3] = int(min(255, 225 * g_val))
             cov = max(0.0, min(1.0, 0.5 - sd / 0.014))
             if cov > 0.0:
-                shine = max(0.0, min(1.0, 0.55 + ny * 0.45 - nx * 0.20))
-                edge_hi = max(0.0, min(1.0, 1.0 + sd * 14.0))
-                glyph_buf[idx] = int(min(255, 228 + 27 * shine + 15 * edge_hi))
-                glyph_buf[idx + 1] = int(min(255, 138 + 62 * shine + 24 * edge_hi))
-                glyph_buf[idx + 2] = int(min(255, 24 + 54 * shine + 30 * edge_hi))
+                shine = max(0.0, min(1.0, 0.55 + ny * 0.48 - nx * 0.22))
+                edge_hi = max(0.0, min(1.0, 1.0 + sd * 15.0))
+                glyph_buf[idx] = int(min(255, 232 + 23 * shine + 14 * edge_hi))
+                glyph_buf[idx + 1] = int(min(255, 146 + 64 * shine + 24 * edge_hi))
+                glyph_buf[idx + 2] = int(min(255, 28 + 56 * shine + 32 * edge_hi))
                 glyph_buf[idx + 3] = int(255 * cov)
+
+    rng = random.Random(42)
+    for y in range(96):
+        for x in range(96):
+            idx = (y * 96 + x) * 4
+            grain = rng.randint(-10, 12)
+            grad = int((y / 96.0) * 14 - (x / 96.0) * 8)
+            die_buf[idx] = max(14, min(68, 30 + grain + grad))
+            die_buf[idx + 1] = max(18, min(76, 36 + grain + grad))
+            die_buf[idx + 2] = max(24, min(88, 46 + grain + grad))
+            die_buf[idx + 3] = 255
+
     t_glyph = Texture.create(size=(sz, sz), colorfmt="rgba")
     t_glyph.blit_buffer(bytes(glyph_buf), colorfmt="rgba", bufferfmt="ubyte")
     t_glow = Texture.create(size=(sz, sz), colorfmt="rgba")
     t_glow.blit_buffer(bytes(glow_buf), colorfmt="rgba", bufferfmt="ubyte")
-    return t_glyph, t_glow
+    t_die = Texture.create(size=(96, 96), colorfmt="rgba")
+    t_die.blit_buffer(bytes(die_buf), colorfmt="rgba", bufferfmt="ubyte")
+    return t_glyph, t_glow, t_die
 
-BTC_GLYPH_TEX, BTC_GLOW_TEX = build_hq_btc_textures()
+BTC_GLYPH_TEX, BTC_GLOW_TEX, CHIP_DIE_TEX = build_hq_btc_textures()
 
 def request_ignore_battery_opt(activity, Context):
     try:
@@ -136,17 +151,17 @@ def set_android_background_mode(enable: bool, ask_battery: bool = False):
                 request_ignore_battery_opt(activity, Context)
             if not hasattr(set_android_background_mode, "wl"):
                 pm = activity.getSystemService(Context.POWER_SERVICE)
-                wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LOTMiner::CPUWakeLock")
+                wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BLTMiner::CPUWakeLock")
                 wl.acquire()
                 set_android_background_mode.wl = wl
             if not hasattr(set_android_background_mode, "wifi_lock"):
                 wm = activity.getApplicationContext().getSystemService(Context.WIFI_SERVICE)
-                wlock = wm.createWifiLock(3, "LOTMiner::WifiHighPerfLock")
+                wlock = wm.createWifiLock(3, "BLTMiner::WifiHighPerfLock")
                 wlock.acquire()
                 set_android_background_mode.wifi_lock = wlock
             if not hasattr(set_android_background_mode, "mcast_lock"):
                 wm = activity.getApplicationContext().getSystemService(Context.WIFI_SERVICE)
-                mlock = wm.createMulticastLock("LOTMiner::P2PMulticastLock")
+                mlock = wm.createMulticastLock("BLTMiner::P2PMulticastLock")
                 mlock.setReferenceCounted(False)
                 mlock.acquire()
                 set_android_background_mode.mcast_lock = mlock
@@ -176,54 +191,114 @@ class CryptoChipWidget(Widget):
         self.share_flash = 0.0
         self.pulses = []
         self.pwr_pulses = []
+        self.aux_pulses = []
         self.spawn_timer = 0.0
         self.pwr_timer = 0.0
+        self.aux_timer = 0.0
         Clock.schedule_interval(self._step, 1.0 / 30.0)
 
     def trigger_share_wave(self):
         self.share_flash = 1.0
         for side in range(4):
-            for pin in range(5):
+            for pin in range(6):
                 self.pulses.append({
                     "side": side,
                     "pin": pin,
                     "prog": 0.0,
-                    "speed": random.uniform(1.4, 2.0),
+                    "speed": random.uniform(1.3, 1.9),
                     "is_share": True,
                 })
 
     def _trace_points(self, side, pin, cx, cy, half, pin_len, w, h):
-        offset = (pin - 2) * dp(21)
-        spread = (pin - 2) * dp(38)
+        offset = (pin - 2.5) * dp(18)
         if side == 0:
+            targets_x = [w * 0.14, w * 0.30, w * 0.45, w * 0.58, w * 0.72, w * 0.86]
+            tx = targets_x[pin % len(targets_x)]
             x0, y0 = cx + offset, cy + half + pin_len
-            x1, y1 = x0, y0 + dp(24)
-            x2, y2 = cx + spread, h + dp(10)
+            mid_y = y0 + dp(22) + (pin % 3) * dp(7)
+            top_y = h - dp(215)
+            return [(x0, y0), (x0, mid_y), (tx, mid_y), (tx, top_y)]
         elif side == 1:
+            spread = (pin - 2.5) * dp(36)
             x0, y0 = cx + offset, cy - half - pin_len
-            x1, y1 = x0, y0 - dp(24)
-            x2, y2 = cx + spread, -dp(10)
+            x1, y1 = x0, y0 - dp(22)
+            x2, y2 = cx + spread, -dp(8)
+            return [(x0, y0), (x1, y1), (x2, y2)]
         elif side == 2:
+            spread = (pin - 2.5) * dp(34)
             x0, y0 = cx - half - pin_len, cy + offset
-            x1, y1 = x0 - dp(24), y0
-            x2, y2 = -dp(10), cy + spread
+            x1, y1 = x0 - dp(22), y0
+            x2, y2 = -dp(8), cy + spread
+            return [(x0, y0), (x1, y1), (x2, y2)]
         else:
+            spread = (pin - 2.5) * dp(34)
             x0, y0 = cx + half + pin_len, cy + offset
-            x1, y1 = x0 + dp(24), y0
-            x2, y2 = w + dp(10), cy + spread
-        return [(x0, y0), (x1, y1), (x2, y2)]
+            x1, y1 = x0 + dp(22), y0
+            x2, y2 = w + dp(8), cy + spread
+            return [(x0, y0), (x1, y1), (x2, y2)]
 
-    def _interp_trace(self, pts, t):
-        (x0, y0), (x1, y1), (x2, y2) = pts
-        d1 = math.hypot(x1 - x0, y1 - y0)
-        d2 = math.hypot(x2 - x1, y2 - y1)
-        tot = max(1.0, d1 + d2)
-        dist = tot * t
-        if dist <= d1:
-            k = dist / max(1.0, d1)
-            return x0 + (x1 - x0) * k, y0 + (y1 - y0) * k
-        k = (dist - d1) / max(1.0, d2)
-        return x1 + (x2 - x1) * k, y1 + (y2 - y1) * k
+    def _aux_chips(self, cx, cy, half, w, h):
+        top_lim = h - dp(215)
+        return [
+            {
+                "x": cx - half - dp(54), "y": cy + half + dp(22), "w": dp(32), "h": dp(24), "pins": 4,
+                "traces": [
+                    [(cx - half - dp(54), cy + half + dp(34)), (dp(14), cy + half + dp(34)), (dp(14), top_lim)],
+                    [(cx - half - dp(38), cy + half + dp(46)), (cx - half - dp(38), top_lim)],
+                ],
+            },
+            {
+                "x": cx + half + dp(22), "y": cy + half + dp(22), "w": dp(32), "h": dp(24), "pins": 4,
+                "traces": [
+                    [(cx + half + dp(54), cy + half + dp(34)), (w - dp(14), cy + half + dp(34)), (w - dp(14), top_lim)],
+                    [(cx + half + dp(38), cy + half + dp(46)), (cx + half + dp(38), top_lim)],
+                ],
+            },
+            {
+                "x": cx - half - dp(58), "y": cy - dp(14), "w": dp(28), "h": dp(28), "pins": 3,
+                "traces": [
+                    [(cx - half - dp(58), cy), (-dp(6), cy)],
+                    [(cx - half - dp(44), cy - dp(14)), (cx - half - dp(44), cy - half - dp(42)), (-dp(6), cy - half - dp(42))],
+                ],
+            },
+            {
+                "x": cx + half + dp(30), "y": cy - dp(14), "w": dp(28), "h": dp(28), "pins": 3,
+                "traces": [
+                    [(cx + half + dp(58), cy), (w + dp(6), cy)],
+                    [(cx + half + dp(44), cy - dp(14)), (cx + half + dp(44), cy - half - dp(42)), (w + dp(6), cy - half - dp(42))],
+                ],
+            },
+            {
+                "x": cx - half - dp(50), "y": cy - half - dp(48), "w": dp(30), "h": dp(22), "pins": 4,
+                "traces": [
+                    [(cx - half - dp(50), cy - half - dp(37)), (-dp(6), cy - half - dp(37))],
+                    [(cx - half - dp(35), cy - half - dp(48)), (cx - half - dp(35), dp(72))],
+                ],
+            },
+            {
+                "x": cx + half + dp(20), "y": cy - half - dp(48), "w": dp(30), "h": dp(22), "pins": 4,
+                "traces": [
+                    [(cx + half + dp(50), cy - half - dp(37)), (w + dp(6), cy - half - dp(37))],
+                    [(cx + half + dp(35), cy - half - dp(48)), (cx + half + dp(35), dp(72))],
+                ],
+            },
+        ]
+
+    def _interp_poly(self, pts, t):
+        segs = []
+        tot = 0.0
+        for i in range(len(pts) - 1):
+            d = math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1])
+            segs.append((pts[i], pts[i + 1], d))
+            tot += d
+        dist = max(1.0, tot) * max(0.0, min(1.0, t))
+        acc = 0.0
+        for p0, p1, d in segs:
+            if acc + d >= dist or d <= 0.001:
+                k = (dist - acc) / max(0.001, d)
+                return p0[0] + (p1[0] - p0[0]) * k, p0[1] + (p1[1] - p0[1]) * k
+            acc += d
+        return pts[-1]
 
     def _step(self, dt):
         if self.paused:
@@ -232,40 +307,93 @@ class CryptoChipWidget(Widget):
         self.share_flash = max(0.0, self.share_flash - dt * 1.8)
         w = self.width if self.width > 10 else Window.width
         h = self.height if self.height > 10 else Window.height
-        cx, cy = self.center_x, self.center_y - dp(6)
-        half = dp(65)
-        pin_len = dp(18)
-        pin_w = dp(8.5)
-        btn_top_y = dp(115)
+        cx, cy = self.center_x, self.center_y - dp(38)
+        half = dp(64)
+        pin_len = dp(16)
+        pin_w = dp(7.5)
+        btn_top_y = dp(72)
+        aux_list = self._aux_chips(cx, cy, half, w, h)
+
         self.spawn_timer += dt
-        rate = 0.08 if self.active else 0.40
-        if self.spawn_timer >= rate and len(self.pulses) < 40:
+        rate = 0.06 if self.active else 0.35
+        if self.spawn_timer >= rate and len(self.pulses) < 48:
             self.spawn_timer = 0.0
             self.pulses.append({
                 "side": random.randint(0, 3),
-                "pin": random.randint(0, 4),
+                "pin": random.randint(0, 5),
                 "prog": 0.0,
-                "speed": random.uniform(0.65, 1.15),
+                "speed": random.uniform(0.75, 1.35),
                 "is_share": False,
             })
+
+        self.aux_timer += dt
+        aux_rate = 0.14 if self.active else 0.55
+        if self.aux_timer >= aux_rate and len(self.aux_pulses) < 24:
+            self.aux_timer = 0.0
+            c_idx = random.randint(0, len(aux_list) - 1)
+            t_idx = random.randint(0, len(aux_list[c_idx]["traces"]) - 1)
+            self.aux_pulses.append({
+                "c_idx": c_idx,
+                "t_idx": t_idx,
+                "prog": 0.0,
+                "speed": random.uniform(0.85, 1.5),
+            })
+
         if self.active:
             self.pwr_timer += dt
-            if self.pwr_timer >= 0.22 and len(self.pwr_pulses) < 12:
+            if self.pwr_timer >= 0.20 and len(self.pwr_pulses) < 12:
                 self.pwr_timer = 0.0
                 self.pwr_pulses.append({"lane": random.choice([-1, 1]), "prog": 0.0})
 
         self.canvas.before.clear()
         with self.canvas.before:
+            # 1. Шины данных от главного процессора ко всем контроллерам
             for side in range(4):
-                for pin in range(5):
+                for pin in range(6):
                     pts = self._trace_points(side, pin, cx, cy, half, pin_len, w, h)
                     flat = [coord for p in pts for coord in p]
-                    base_a = 0.22 if self.active else 0.10
-                    Color(0.88, 0.56, 0.14, base_a + 0.26 * self.share_flash)
+                    base_a = 0.24 if self.active else 0.11
+                    Color(0.86, 0.55, 0.14, base_a + 0.28 * self.share_flash)
                     Line(points=flat, width=1.15)
-                    vx, vy = pts[1]
-                    Color(0.95, 0.65, 0.18, base_a + 0.15)
+                    for vx, vy in pts[1:-1]:
+                        Color(0.96, 0.68, 0.20, base_a + 0.18)
+                        Ellipse(pos=(vx - dp(2.0), vy - dp(2.0)), size=(dp(4.0), dp(4.0)))
+
+            # 2. Каналы от вспомогательных 3D-чипов и сами 3D-микроконтроллеры
+            for idx_c, chip in enumerate(aux_list):
+                for tr in chip["traces"]:
+                    flat_tr = [c for p in tr for c in p]
+                    Color(0.32, 0.68, 0.88, 0.22 if self.active else 0.10)
+                    Line(points=flat_tr, width=1.05)
+                    vx, vy = tr[-1]
+                    Color(0.45, 0.85, 0.98, 0.35 if self.active else 0.15)
                     Ellipse(pos=(vx - dp(2.2), vy - dp(2.2)), size=(dp(4.4), dp(4.4)))
+
+                ax, ay, aw, ah = chip["x"], chip["y"], chip["w"], chip["h"]
+                # Тень 3D-корпуса
+                Color(0.01, 0.012, 0.016, 0.85)
+                RoundedRectangle(pos=(ax + dp(2), ay - dp(3)), size=(aw, ah), radius=[dp(4)])
+                # Ножки чипа
+                p_cnt = chip["pins"]
+                for pi in range(p_cnt):
+                    px_pin = ax + (aw / (p_cnt + 1)) * (pi + 1) - dp(1.5)
+                    Color(0.72, 0.76, 0.82, 0.95)
+                    Rectangle(pos=(px_pin, ay - dp(3.5)), size=(dp(3.0), dp(3.5)))
+                    Rectangle(pos=(px_pin, ay + ah), size=(dp(3.0), dp(3.5)))
+                # Фаска и верхняя крышка 3D-чипа
+                Color(0.22, 0.26, 0.32, 1.0)
+                RoundedRectangle(pos=(ax, ay), size=(aw, ah), radius=[dp(4)])
+                Color(0.08, 0.095, 0.12, 1.0)
+                RoundedRectangle(pos=(ax + dp(2), ay + dp(2)), size=(aw - dp(4), ah - dp(4)), radius=[dp(3)])
+                # Мерцающий SMD-диод активности на чипе
+                blink = 0.5 + 0.5 * math.sin(self.t * (5.5 if self.active else 1.5) + idx_c * 1.7)
+                if self.active:
+                    Color(1.0, 0.65, 0.15, 0.35 + 0.65 * blink)
+                else:
+                    Color(0.35, 0.55, 0.65, 0.25 + 0.35 * blink)
+                Ellipse(pos=(ax + dp(4.5), ay + ah - dp(7.5)), size=(dp(3.4), dp(3.4)))
+
+            # 3. Силовая шина от кнопки питания к главному чипу
             chip_bot_y = cy - half - pin_len
             for lane in (-1, 1):
                 bx0 = cx + lane * dp(44)
@@ -281,9 +409,11 @@ class CryptoChipWidget(Widget):
                     Color(0.32, 0.36, 0.42, 0.35)
                     Line(points=bus_pts, width=1.8)
                 Ellipse(pos=(bx0 - dp(3.5), btn_top_y - dp(3.5)), size=(dp(7), dp(7)))
+
+            # 4. Бегущие мерцающие импульсы по всем каналам
             alive_pwr = []
             for pp in self.pwr_pulses:
-                pp["prog"] += dt * 1.45
+                pp["prog"] += dt * 1.5
                 if pp["prog"] >= 1.0:
                     continue
                 alive_pwr.append(pp)
@@ -297,9 +427,22 @@ class CryptoChipWidget(Widget):
                     px, py = bx0 + (bx1 - bx0) * ((t_p - 0.45) / 0.10), mid_y
                 else:
                     px, py = bx1, mid_y + (chip_bot_y - mid_y) * ((t_p - 0.55) / 0.45)
-                Color(1.0, 0.86, 0.40, 0.98)
-                Ellipse(pos=(px - dp(3.6), py - dp(3.6)), size=(dp(7.2), dp(7.2)))
+                Color(1.0, 0.88, 0.42, 0.98)
+                Ellipse(pos=(px - dp(3.5), py - dp(3.5)), size=(dp(7.0), dp(7.0)))
             self.pwr_pulses = alive_pwr
+
+            alive_aux = []
+            for ap in self.aux_pulses:
+                ap["prog"] += ap["speed"] * dt
+                if ap["prog"] >= 1.0:
+                    continue
+                alive_aux.append(ap)
+                tr = aux_list[ap["c_idx"]]["traces"][ap["t_idx"]]
+                px, py = self._interp_poly(tr, ap["prog"])
+                Color(0.45, 0.90, 1.0, 0.85 if self.active else 0.38)
+                Ellipse(pos=(px - dp(2.3), py - dp(2.3)), size=(dp(4.6), dp(4.6)))
+            self.aux_pulses = alive_aux
+
             alive = []
             for p in self.pulses:
                 p["prog"] += p["speed"] * dt
@@ -307,19 +450,20 @@ class CryptoChipWidget(Widget):
                     continue
                 alive.append(p)
                 pts = self._trace_points(p["side"], p["pin"], cx, cy, half, pin_len, w, h)
-                t_pos = p["prog"] if p["is_share"] else (1.0 - p["prog"])
-                px, py = self._interp_trace(pts, t_pos)
+                t_pos = p["prog"] if (p["side"] == 0 or p["is_share"]) else (1.0 - p["prog"])
+                px, py = self._interp_poly(pts, t_pos)
                 if p["is_share"]:
-                    Color(1.0, 0.85, 0.35, 0.95)
-                    Ellipse(pos=(px - dp(3.5), py - dp(3.5)), size=(dp(7.0), dp(7.0)))
+                    Color(1.0, 0.88, 0.38, 0.98)
+                    Ellipse(pos=(px - dp(3.6), py - dp(3.6)), size=(dp(7.2), dp(7.2)))
                 else:
-                    Color(0.98, 0.64, 0.16, 0.78 if self.active else 0.32)
-                    Ellipse(pos=(px - dp(2.2), py - dp(2.2)), size=(dp(4.4), dp(4.4)))
+                    Color(1.0, 0.68, 0.18, 0.85 if self.active else 0.35)
+                    Ellipse(pos=(px - dp(2.3), py - dp(2.3)), size=(dp(4.6), dp(4.6)))
             self.pulses = alive
 
+            # 5. Главный 3D-процессор: выводы (ножки), нижний разъём, корпус и текстура кристалла
             for side in range(4):
-                for pin in range(5):
-                    off = (pin - 2) * dp(21)
+                for pin in range(6):
+                    off = (pin - 2.5) * dp(18)
                     if side == 0:
                         px, py, pw, ph = cx + off - pin_w * 0.5, cy + half - dp(2), pin_w, pin_len
                     elif side == 1:
@@ -328,45 +472,78 @@ class CryptoChipWidget(Widget):
                         px, py, pw, ph = cx - half - pin_len + dp(2), cy + off - pin_w * 0.5, pin_len, pin_w
                     else:
                         px, py, pw, ph = cx + half - dp(2), cy + off - pin_w * 0.5, pin_len, pin_w
-                    Color(0.68, 0.40, 0.06, 1.0)
-                    RoundedRectangle(pos=(px, py), size=(pw, ph), radius=[dp(3)])
-                    Color(0.96, 0.66, 0.16, 1.0)
-                    RoundedRectangle(pos=(px + dp(1), py + dp(1)), size=(pw - dp(2), ph - dp(2)), radius=[dp(2.5)])
+                    Color(0.62, 0.38, 0.08, 1.0)
+                    RoundedRectangle(pos=(px, py), size=(pw, ph), radius=[dp(2.5)])
+                    Color(0.96, 0.68, 0.20, 1.0)
+                    RoundedRectangle(pos=(px + dp(1), py + dp(1)), size=(pw - dp(2), ph - dp(2)), radius=[dp(2)])
 
-            Color(0.015, 0.018, 0.024, 0.88)
-            RoundedRectangle(pos=(cx - half - dp(2), cy - half - dp(5)), size=(half * 2 + dp(4), half * 2 + dp(4)), radius=[dp(18)])
-            Color(0.16, 0.185, 0.22, 1.0)
-            RoundedRectangle(pos=(cx - half, cy - half), size=(half * 2, half * 2), radius=[dp(16)])
-            in1 = half * 0.86
-            Color(0.055, 0.065, 0.082, 1.0)
-            RoundedRectangle(pos=(cx - in1, cy - in1), size=(in1 * 2, in1 * 2), radius=[dp(12)])
-            in2 = half * 0.80
-            Color(0.090, 0.105, 0.128, 1.0)
-            RoundedRectangle(pos=(cx - in2, cy - in2), size=(in2 * 2, in2 * 2), radius=[dp(10)])
+            # Нижний 3D-коннектор (как на референсе)
+            Color(0.14, 0.17, 0.21, 1.0)
+            RoundedRectangle(pos=(cx - dp(22), cy - half - dp(19)), size=(dp(44), dp(14)), radius=[dp(3)])
+            for k_pin in range(5):
+                kx = cx - dp(17) + k_pin * dp(7.5)
+                Color(0.95, 0.68, 0.18, 1.0)
+                Rectangle(pos=(kx, cy - half - dp(22)), size=(dp(4.5), dp(5)))
+
+            # Глубокая 3D-тень и многослойный металлический корпус
+            Color(0.01, 0.014, 0.020, 0.92)
+            RoundedRectangle(pos=(cx - half - dp(1), cy - half - dp(7)), size=(half * 2 + dp(6), half * 2 + dp(6)), radius=[dp(16)])
+            Color(0.24, 0.28, 0.34, 1.0)
+            RoundedRectangle(pos=(cx - half, cy - half), size=(half * 2, half * 2), radius=[dp(14)])
+            in1 = half * 0.88
+            Color(0.055, 0.068, 0.085, 1.0)
+            RoundedRectangle(pos=(cx - in1, cy - in1), size=(in1 * 2, in1 * 2), radius=[dp(11)])
+            # Позолоченные контактные площадки (via) по углам подложки
+            for vx_s in (-1, 1):
+                for vy_s in (-1, 1):
+                    vx = cx + vx_s * (in1 - dp(7))
+                    vy = cy + vy_s * (in1 - dp(7))
+                    Color(0.95, 0.68, 0.18, 0.90)
+                    Ellipse(pos=(vx - dp(3.5), vy - dp(3.5)), size=(dp(7), dp(7)))
+                    Color(0.08, 0.10, 0.12, 1.0)
+                    Ellipse(pos=(vx - dp(1.5), vy - dp(1.5)), size=(dp(3), dp(3)))
+
+            # Шероховатая текстурированная крышка кристалла
+            in2 = half * 0.76
+            Color(1.0, 1.0, 1.0, 1.0)
+            RoundedRectangle(texture=CHIP_DIE_TEX, pos=(cx - in2, cy - in2 + dp(2)), size=(in2 * 2, in2 * 2), radius=[dp(8)])
+            Color(0.45, 0.50, 0.58, 0.65)
+            Line(rounded_rectangle=(cx - in2, cy - in2 + dp(2), in2 * 2, in2 * 2, dp(8)), width=1.1)
+
             for c_i in range(8):
                 lx = cx - dp(28) + c_i * dp(8)
-                ly = cy - in2 + dp(6)
+                ly = cy - in1 + dp(5)
                 lit = self.active and (c_i < self.active_cores)
-                Color(1.0, 0.62, 0.12, 0.98) if lit else Color(0.20, 0.23, 0.28, 0.75)
+                Color(1.0, 0.65, 0.14, 0.98) if lit else Color(0.20, 0.24, 0.30, 0.75)
                 Ellipse(pos=(lx - dp(1.8), ly - dp(1.8)), size=(dp(3.6), dp(3.6)))
+
             pulse = 0.5 + 0.5 * math.sin(self.t * (3.0 if self.active else 1.4))
-            g_alpha = (0.72 + 0.22 * pulse) if self.active else 0.42
+            g_alpha = (0.74 + 0.22 * pulse) if self.active else 0.44
             g_alpha = min(1.0, g_alpha + 0.35 * self.share_flash)
-            logo_sz = half * 1.38
-            Color(1.0, 0.58, 0.10, g_alpha)
-            Rectangle(texture=BTC_GLOW_TEX, pos=(cx - logo_sz * 0.5, cy + dp(4) - logo_sz * 0.5), size=(logo_sz, logo_sz))
+            logo_sz = half * 1.32
+            Color(1.0, 0.60, 0.12, g_alpha)
+            Rectangle(texture=BTC_GLOW_TEX, pos=(cx - logo_sz * 0.5, cy + dp(3) - logo_sz * 0.5), size=(logo_sz, logo_sz))
             Color(1.0, 1.0, 1.0, 1.0)
-            Rectangle(texture=BTC_GLYPH_TEX, pos=(cx - logo_sz * 0.5, cy + dp(4) - logo_sz * 0.5), size=(logo_sz, logo_sz))
+            Rectangle(texture=BTC_GLYPH_TEX, pos=(cx - logo_sz * 0.5, cy + dp(3) - logo_sz * 0.5), size=(logo_sz, logo_sz))
 
 class InstrumentPanel(BoxLayout):
-    def __init__(self, bg=(0.065, 0.075, 0.095, 0.96), border=(0.26, 0.30, 0.38, 0.90), led=(0.96, 0.60, 0.14, 1.0), radius=8, **kwargs):
+    def __init__(self, bg=(0.065, 0.075, 0.095, 0.96), border=(0.28, 0.33, 0.42, 0.92), led=(0.96, 0.60, 0.14, 1.0), radius=8, pins_bottom=True, **kwargs):
         super().__init__(**kwargs)
         self.rad = dp(radius)
+        self.pins_bottom = pins_bottom
         with self.canvas.before:
+            self._c_sh = Color(0.01, 0.014, 0.020, 0.85)
+            self._r_sh = RoundedRectangle(pos=(self.x + dp(1.5), self.y - dp(2.5)), size=self.size, radius=[self.rad])
+            self._c_pins = Color(0.75, 0.56, 0.22, 0.90)
+            self._pins = []
+            for _ in range(5):
+                self._pins.append(Rectangle(pos=self.pos, size=(dp(4), dp(3.5))))
             self._c_bg = Color(*bg)
             self._r_bg = RoundedRectangle(pos=self.pos, size=self.size, radius=[self.rad])
+            self._c_in = Color(0.035, 0.042, 0.055, 0.65)
+            self._r_in = RoundedRectangle(pos=(self.x + dp(2), self.y + dp(2)), size=(max(1, self.width - dp(4)), max(1, self.height - dp(4))), radius=[max(1, self.rad - dp(2))])
             self._c_bd = Color(*border)
-            self._r_bd = Line(rounded_rectangle=(self.x, self.y, self.width, self.height, self.rad), width=1.15)
+            self._r_bd = Line(rounded_rectangle=(self.x, self.y, self.width, self.height, self.rad), width=1.2)
             self._c_led = Color(*led)
             self._r_led = Rectangle(pos=(self.x + dp(6), self.top - dp(4)), size=(dp(14), dp(2.2)))
         self.bind(pos=self._sync, size=self._sync)
@@ -378,10 +555,23 @@ class InstrumentPanel(BoxLayout):
             self._c_led.rgba = led
 
     def _sync(self, *_):
+        self._r_sh.pos = (self.x + dp(1.5), self.y - dp(2.5))
+        self._r_sh.size = self.size
         self._r_bg.pos = self.pos
         self._r_bg.size = self.size
+        self._r_in.pos = (self.x + dp(2), self.y + dp(2))
+        self._r_in.size = (max(1, self.width - dp(4)), max(1, self.height - dp(4)))
         self._r_bd.rounded_rectangle = (self.x, self.y, self.width, self.height, self.rad)
         self._r_led.pos = (self.x + dp(8), self.top - dp(3.5))
+        cnt = len(self._pins)
+        if self.pins_bottom and self.width > dp(20):
+            for idx, p in enumerate(self._pins):
+                px = self.x + (self.width / (cnt + 1)) * (idx + 1) - dp(2)
+                p.pos = (px, self.y - dp(3.2))
+                p.size = (dp(4), dp(3.2))
+        else:
+            for p in self._pins:
+                p.size = (0, 0)
 
 class MetricModule(InstrumentPanel):
     def __init__(self, title, val_text, val_color=(0.98, 0.72, 0.24, 1), led=(0.96, 0.60, 0.14, 0.9), **kwargs):
@@ -420,7 +610,7 @@ class PowerSupplyButton(ButtonBehavior, InstrumentPanel):
     def __init__(self, **kwargs):
         super().__init__(
             orientation="horizontal", bg=(0.08, 0.095, 0.12, 0.98), border=(0.34, 0.38, 0.46, 0.95),
-            led=(0.45, 0.50, 0.58, 0.8), radius=10, padding=[dp(14), dp(8)], spacing=dp(10),
+            led=(0.45, 0.50, 0.58, 0.8), radius=10, pins_bottom=False, padding=[dp(14), dp(8)], spacing=dp(10),
             size_hint_y=None, height=dp(54), **kwargs
         )
         dot_box = Widget(size_hint=(None, None), size=(dp(12), dp(12)), pos_hint={"center_y": 0.5})
@@ -431,7 +621,7 @@ class PowerSupplyButton(ButtonBehavior, InstrumentPanel):
         self.add_widget(dot_box)
         txt_col = BoxLayout(orientation="vertical", spacing=dp(1))
         self.main_lbl = Label(text="ПОДАТЬ ПИТАНИЕ НА ЧИП", bold=True, font_size="13sp", color=(0.86, 0.90, 0.96, 1), halign="left", valign="bottom")
-        self.sub_lbl = Label(text="Линия 12V • Вычисление SHA-256 + P2P реестр LOT", font_size="9.5sp", color=(0.56, 0.62, 0.70, 1), halign="left", valign="top")
+        self.sub_lbl = Label(text="Линия 12V • Вычисление SHA-256 + P2P реестр BLT", font_size="9.5sp", color=(0.56, 0.62, 0.70, 1), halign="left", valign="top")
         self.main_lbl.bind(size=self.main_lbl.setter("text_size"))
         self.sub_lbl.bind(size=self.sub_lbl.setter("text_size"))
         txt_col.add_widget(self.main_lbl)
@@ -459,8 +649,9 @@ class PowerSupplyButton(ButtonBehavior, InstrumentPanel):
             self.state_lbl.text = "ПУСК"
             self.state_lbl.color = (0.86, 0.90, 0.96, 1)
 
-class LOTMinerApp(App):
+class BLTMinerApp(App):
     def build(self):
+        self.title = "Bitcoin Luck Terminal"
         self.running = False
         self.core_choices = [1, 4, 8]
         self.active_cores = 4
@@ -482,17 +673,19 @@ class LOTMinerApp(App):
         self.chip_widget.active_cores = self.active_cores
         root.add_widget(self.chip_widget)
         screen = BoxLayout(orientation="vertical", padding=[dp(11), dp(8), dp(11), dp(8)], spacing=dp(5))
-        rack = BoxLayout(orientation="vertical", size_hint_y=None, height=dp(82), spacing=dp(4))
-        row1 = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(40), spacing=dp(4))
-        row2 = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(38), spacing=dp(4))
-        self.mod_speed = MetricModule("МОЩНОСТЬ ЧИПА", "0.0 kH/s", val_color=(1.0, 0.72, 0.22, 1), led=(0.45, 0.50, 0.58, 0.8), size_hint_x=0.40)
-        self.mod_shares = MetricModule("ШАРЫ BTC ПУЛА", "0", val_color=(0.90, 0.94, 0.98, 1), led=(0.35, 0.65, 0.95, 0.9), size_hint_x=0.30)
-        self.mod_tickets = MetricModule("БИЛЕТЫ LOT", "0", val_color=(0.99, 0.74, 0.24, 1), led=(0.98, 0.62, 0.14, 0.9), size_hint_x=0.30)
+        rack = BoxLayout(orientation="vertical", size_hint_y=None, height=dp(84), spacing=dp(5))
+        row1 = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(40), spacing=dp(5))
+        row2 = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(39), spacing=dp(5))
+        self.mod_speed = MetricModule("МОЩНОСТЬ ЧИПА", "0.0 kH/s", val_color=(1.0, 0.72, 0.22, 1), led=(0.45, 0.50, 0.58, 0.8), size_hint_x=0.36)
+        self.mod_shares = MetricModule("ШАРЫ BTC", "0", val_color=(0.90, 0.94, 0.98, 1), led=(0.35, 0.65, 0.95, 0.9), size_hint_x=0.22)
+        self.mod_record = MetricModule("РЕКОРД DIFF", "0", val_color=(0.45, 0.95, 0.65, 1), led=(0.25, 0.88, 0.52, 0.9), size_hint_x=0.22)
+        self.mod_tickets = MetricModule("БИЛЕТЫ BLT", "0", val_color=(0.99, 0.74, 0.24, 1), led=(0.98, 0.62, 0.14, 0.9), size_hint_x=0.20)
         row1.add_widget(self.mod_speed)
         row1.add_widget(self.mod_shares)
+        row1.add_widget(self.mod_record)
         row1.add_widget(self.mod_tickets)
         self.mod_blocks = MetricModule("СОЛО-ПУЛ / БЛОКИ", "OFFLINE (0)", val_color=(0.45, 0.88, 1.0, 1), led=(0.35, 0.75, 0.95, 0.9), size_hint_x=0.48)
-        self.mod_won = MetricModule("РЕЕСТР БАЛАНСА LOT", "0 LOT", val_color=(1.0, 0.84, 0.32, 1), led=(1.0, 0.72, 0.18, 1.0), size_hint_x=0.52)
+        self.mod_won = MetricModule("РЕЕСТР БАЛАНСА BLT", "0 BLT", val_color=(1.0, 0.84, 0.32, 1), led=(1.0, 0.72, 0.18, 1.0), size_hint_x=0.52)
         row2.add_widget(self.mod_blocks)
         row2.add_widget(self.mod_won)
         rack.add_widget(row1)
@@ -504,7 +697,7 @@ class LOTMinerApp(App):
             led=(0.45, 0.50, 0.58, 0.8), radius=10, padding=[dp(9), dp(6)], spacing=dp(4), size_hint_y=None, height=dp(74)
         )
         cap_row = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(22), spacing=dp(4))
-        self.term_lbl = Label(text="SYS // BTC_TERMINAL [UNLOCKED]", font_size="9sp", bold=True, color=(0.64, 0.70, 0.78, 1), halign="left", valign="middle")
+        self.term_lbl = Label(text="SYS // BLT_TERMINAL [UNLOCKED]", font_size="9sp", bold=True, color=(0.64, 0.70, 0.78, 1), halign="left", valign="middle")
         self.term_lbl.bind(size=self.term_lbl.setter("text_size"))
 
         mode_col = (0.98, 0.45, 0.22, 1) if self.thermal_mode == "FARM" else (0.35, 0.92, 0.62, 1)
@@ -537,23 +730,28 @@ class LOTMinerApp(App):
         )
         self.wallet_slot.add_widget(self.addr_input)
         screen.add_widget(self.wallet_slot)
+
+        # Панель статуса и рекордов теперь наверху — сразу под терминалом кошелька
+        log_box = InstrumentPanel(
+            orientation="vertical", bg=(0.048, 0.056, 0.070, 0.96), border=(0.26, 0.32, 0.42, 0.90),
+            led=(0.96, 0.60, 0.14, 0.95), radius=8, padding=[dp(8), dp(4)], spacing=dp(3), size_hint_y=None, height=dp(44)
+        )
+        self.log_lbl = Label(text=f"[{time.strftime('%H:%M:%S')}] Контроллер в режиме ожидания. Подайте питание.", font_size="10.5sp", color=(0.86, 0.90, 0.96, 1), halign="left", valign="middle")
+        self.log_lbl.bind(size=self.log_lbl.setter("text_size"))
+        log_box.add_widget(self.log_lbl)
+        self.prog_bar = RoundProgress()
+        log_box.add_widget(self.prog_bar)
+        screen.add_widget(log_box)
+
         screen.add_widget(Widget(size_hint_y=1.0))
         self.pilot_btn = PowerSupplyButton()
         self.pilot_btn.bind(on_press=self.toggle_mining)
         screen.add_widget(self.pilot_btn)
-        self.prog_bar = RoundProgress()
-        screen.add_widget(self.prog_bar)
-        log_box = InstrumentPanel(bg=(0.048, 0.056, 0.070, 0.96), border=(0.24, 0.28, 0.35, 0.85), led=(0.96, 0.60, 0.14, 0.9), radius=8, padding=[dp(8), dp(5)], size_hint_y=None, height=dp(40))
-        self.log_lbl = Label(text=f"[{time.strftime('%H:%M:%S')}] Контроллер в режиме ожидания. Подайте питание.", font_size="10.5sp", color=(0.82, 0.86, 0.92, 1), halign="left", valign="middle")
-        self.log_lbl.bind(size=self.log_lbl.setter("text_size"))
-        log_box.add_widget(self.log_lbl)
-        screen.add_widget(log_box)
         root.add_widget(screen)
         set_android_background_mode(True, ask_battery=False)
         Clock.schedule_interval(self.poll_service_stats, 1.0)
         self.poll_service_stats(0)
         return root
-
 
     def _set_running_visuals(self, active: bool):
         self.running = active
@@ -562,12 +760,12 @@ class LOTMinerApp(App):
         self.core_btn.disabled = active
         self.pilot_btn.set_active(active)
         if active:
-            self.term_lbl.text = "SYS // BTC_TERMINAL [LOCKED]"
+            self.term_lbl.text = "SYS // BLT_TERMINAL [LOCKED]"
             self.term_lbl.color = (1.0, 0.74, 0.26, 1)
             self.wallet_slot.set_style((0.12, 0.085, 0.045, 0.96), (0.96, 0.58, 0.14, 0.95), (1.0, 0.65, 0.16, 1.0))
             self.mod_speed.set_style((0.12, 0.085, 0.045, 0.96), (0.96, 0.58, 0.14, 0.90), (1.0, 0.65, 0.16, 1.0))
         else:
-            self.term_lbl.text = "SYS // BTC_TERMINAL [UNLOCKED]"
+            self.term_lbl.text = "SYS // BLT_TERMINAL [UNLOCKED]"
             self.term_lbl.color = (0.64, 0.70, 0.78, 1)
             self.wallet_slot.set_style((0.060, 0.070, 0.088, 0.96), (0.32, 0.36, 0.44, 0.90), (0.45, 0.50, 0.58, 0.8))
             self.mod_speed.set_style((0.065, 0.075, 0.095, 0.96), (0.26, 0.30, 0.38, 0.90), (0.45, 0.50, 0.58, 0.8))
@@ -644,6 +842,7 @@ class LOTMinerApp(App):
         active_pool = st.get("active_pool", "OFFLINE")
         pool_diff = int(st.get("pool_diff", 0))
         pool_sh = int(st.get("pool_shares_sent", 0))
+        best_diff = st.get("best_diff_fmt", "0")
         active_peers = st.get("active_peers", [])
         recent_tickets = st.get("recent_tickets", [])
         if cd_left > 0:
@@ -657,17 +856,19 @@ class LOTMinerApp(App):
             tk_lines = []
             for t in recent_tickets:
                 w_short = str(t.get("winner", ""))[:10] + "..."
-                tk_lines.append(f"• {t.get('ticket')} | +{t.get('reward')} LOT ({w_short})")
+                t_code = str(t.get("ticket", "")).replace("LOT-", "BLT-")
+                tk_lines.append(f"• {t_code} | +{t.get('reward')} BLT ({w_short})")
             tickets_txt = "\n".join(tk_lines)
         else:
             tickets_txt = "• Розыгрышей пока не зафиксировано"
         summary = (
-            f"Мой узел: {my_addr} | Блок LOT: #{lot_h}\n"
+            f"Мой узел: {my_addr} | Блок BLT: #{lot_h}\n"
             f"BTC-пул: {active_pool} (сложн. {pool_diff} | шар: {pool_sh})\n"
+            f"Личный рекорд сложности: {best_diff}\n"
             f"Статус: {pot_status} | В кубышке: {pot_cnt} уч.\n"
             f"Удача: x{luck:.2f} | АКБ: {bat_temp}°C ({bat_pct}%) | Режим: {self.thermal_mode}\n\n"
             f"АКТИВНЫЕ УЗЛЫ ({peers_cnt + 1}):\n{peers_txt}\n\n"
-            f"ПОСЛЕДНИЕ ВЫИГРЫШИ LOT:\n{tickets_txt}"
+            f"ПОСЛЕДНИЕ ВЫИГРЫШИ BLT:\n{tickets_txt}"
         )
 
         box = BoxLayout(orientation="vertical", padding=dp(10), spacing=dp(6))
@@ -688,7 +889,7 @@ class LOTMinerApp(App):
         row.add_widget(btn_add)
         box.add_widget(row)
 
-        pop = Popup(title="Монитор сети P2P LOT", content=box, size_hint=(0.92, 0.78))
+        pop = Popup(title="Bitcoin Luck Terminal • Сеть P2P", content=box, size_hint=(0.92, 0.78))
 
         def _copy(_):
             Clipboard.copy(my_addr)
@@ -747,7 +948,7 @@ class LOTMinerApp(App):
         except Exception:
             pass
         if self.fb_engine is None:
-            self.fb_engine = MinerEngine(data_dir=get_android_data_dir(), client_tag="LOT_Chip_HW/3.6")
+            self.fb_engine = MinerEngine(data_dir=get_android_data_dir(), client_tag="NerdMinerV2")
         self.fb_engine.start_mining(wallet, self.active_cores, thermal_mode=self.thermal_mode)
 
     def full_exit(self, _instance):
@@ -784,10 +985,11 @@ class LOTMinerApp(App):
             self._prev_srv_shares = pool_shares
             self.mod_tickets.val_lbl.text = str(st.get("tickets_sent", 0))
             self.mod_shares.val_lbl.text = str(pool_shares)
+            self.mod_record.val_lbl.text = str(st.get("best_diff_fmt", "0"))
             pool_name = str(st.get("active_pool", "OFFLINE")).split(":")[0]
             blocks_cnt = int(st.get("btc_blocks_found", 0))
             self.mod_blocks.val_lbl.text = f"{pool_name} ({blocks_cnt})" if srv_run else f"OFFLINE ({blocks_cnt})"
-            self.mod_won.val_lbl.text = f"{st.get('won_lot', 0)} LOT"
+            self.mod_won.val_lbl.text = f"{st.get('won_lot', 0)} BLT"
             peers_cnt = int(st.get("peers_cnt", 0))
             self.node_btn.text = f"P2P:{peers_cnt + 1} [+]"
             t_ready = bool(st.get("ticket_ready", False))
@@ -810,4 +1012,4 @@ class LOTMinerApp(App):
         self.poll_service_stats(0)
 
 if __name__ == "__main__":
-    LOTMinerApp().run()
+    BLTMinerApp().run()
