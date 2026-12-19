@@ -92,7 +92,7 @@ def load_c_miner():
         lib = ctypes.CDLL(so_path)
         u32 = ctypes.c_uint32
         u64 = ctypes.c_uint64
-        lib.mine_batch.argtypes = [ctypes.c_char_p, u32, u32, u64, ctypes.POINTER(u32)]
+        lib.mine_batch.argtypes = [ctypes.c_char_p, u32, u32, u64, ctypes.POINTER(u32), ctypes.POINTER(u32)]
         lib.mine_batch.restype = u32
         return lib
     except Exception:
@@ -116,7 +116,7 @@ def diff_to_target_hi64(diff: float) -> tuple:
     return full_t, hi64
 
 class MinerEngine:
-    def __init__(self, data_dir=None, client_tag="BLT_Chip_BG/3.8"):
+    def __init__(self, data_dir=None, client_tag="BLT_Chip_BG/4.0"):
         self.data_dir = data_dir or get_android_data_dir()
         os.makedirs(self.data_dir, exist_ok=True)
         self.client_tag = client_tag
@@ -135,12 +135,17 @@ class MinerEngine:
         self.tickets_sent = 0
         self.shares_found = 0
         self.btc_blocks_found = 0
+        self.best_diff = 0.0
+        self.start_ts = 0.0
+        self.pool_idx = 0
+        self.active_pool_name = "ОЖИДАНИЕ"
         self.total_hashes = 0
         self.current_khs = 0.0
         self.pool_diff = 16.0
         self.pool_target, self.target_hi64 = diff_to_target_hi64(16.0)
         self.pending_shares = {}
         self.submit_seq = 10
+        self.abort_c = ctypes.c_uint32(0)
         self.log_text = "Контроллер BLT в режиме ожидания. Подайте питание."
         self.prog = 0.0
         self.ticket_ready = False
@@ -164,6 +169,7 @@ class MinerEngine:
                 self.tickets_sent = int(st.get("tickets_sent", 0))
                 self.shares_found = int(st.get("shares_found", 0))
                 self.btc_blocks_found = int(st.get("btc_blocks_found", 0))
+                self.best_diff = float(st.get("best_diff", 0.0))
                 self.last_ticket_prevhash = st.get("last_ticket_prevhash", "")
         except Exception:
             pass
@@ -204,6 +210,18 @@ class MinerEngine:
         self.update_thermal_guard()
         self.save_stats()
 
+    def switch_next_pool(self):
+        self.pool_idx = (self.pool_idx + 1) % len(POOLS)
+        self.abort_c.value = 1
+        if self.pool_sock:
+            try:
+                self.pool_sock.close()
+            except Exception:
+                pass
+        nxt_host, nxt_port = POOLS[self.pool_idx]
+        self.log_text = f"Переключение на пул {nxt_host}:{nxt_port}..."
+        self.save_stats()
+
     def save_stats(self):
         try:
             with self.p2p.lock:
@@ -218,6 +236,7 @@ class MinerEngine:
                 cd_until = int(acc.get("cooldown_until_btc", 0)) if acc else 0
                 btc_h = int(self.p2p.last_btc_height)
                 recent_tk = list(self.p2p.recent_tickets[:8])
+            uptime_sec = int(time.time() - self.start_ts) if (self.running and self.start_ts > 0) else 0
             with self.hash_lock:
                 data = {
                     "running": self.running,
@@ -233,6 +252,10 @@ class MinerEngine:
                     "tickets_sent": self.tickets_sent,
                     "shares_found": self.shares_found,
                     "btc_blocks_found": self.btc_blocks_found,
+                    "best_diff": self.best_diff,
+                    "pool_diff": self.pool_diff,
+                    "active_pool": self.active_pool_name,
+                    "uptime_sec": uptime_sec,
                     "won_lot": won_lot,
                     "luck": luck,
                     "in_pot": in_pot,
@@ -263,6 +286,8 @@ class MinerEngine:
         self.active_cores = cores
         self.thermal_mode = "FARM" if str(thermal_mode).upper() == "FARM" else "ECO"
         self.update_thermal_guard()
+        self.start_ts = time.time()
+        self.abort_c.value = 0
         self.running = True
         self.log_text = f"Питание подано ({cores} яд. | {self.thermal_mode})..."
         self.save_stats()
@@ -272,10 +297,12 @@ class MinerEngine:
 
     def stop_mining(self):
         self.running = False
+        self.abort_c.value = 1
         self.current_khs = 0.0
         self.prog = 0.0
         self.ticket_ready = False
         self.thermal_state = "OK"
+        self.active_pool_name = "ОСТАНОВЛЕН"
         self.log_text = "Питание отключено. Чип остановлен."
         if self.pool_sock:
             try:
@@ -285,12 +312,16 @@ class MinerEngine:
         self.save_stats()
 
     def connect_pool(self):
-        for host, port in POOLS:
+        total = len(POOLS)
+        for step in range(total):
+            idx = (self.pool_idx + step) % total
+            host, port = POOLS[idx]
             try:
                 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 s.settimeout(6)
                 s.connect((host, port))
                 s.settimeout(0.25)
+                self.pool_idx = idx
                 return s, f"{host}:{port}"
             except Exception:
                 continue
@@ -305,13 +336,17 @@ class MinerEngine:
             new_diff = float(msg["params"][0])
             self.pool_diff = new_diff
             self.pool_target, self.target_hi64 = diff_to_target_hi64(new_diff)
-            self.log_text = f"Сложность пула установлена: {new_diff:g}"
+            self.log_text = f"Сложность пула: {new_diff:g}"
             self.save_stats()
             return
         if msg.get("method") == "mining.notify":
-            self.current_job = msg["params"]
+            params = msg["params"]
+            clean = bool(params[8]) if len(params) > 8 else False
+            self.current_job = params
             self.job_version += 1
-            if self.current_job[1] != self.last_ticket_prevhash and self.thermal_state == "OK":
+            if clean:
+                self.abort_c.value = 1
+            if params[1] != self.last_ticket_prevhash and self.thermal_state == "OK":
                 self.log_text = f"Новый блок BTC (Diff {self.pool_diff:g})! Поиск шары..."
                 self.prog = 0.08
                 self.save_stats()
@@ -320,8 +355,11 @@ class MinerEngine:
             info = self.pending_shares.pop(mid)
             if msg.get("result") is True:
                 send_ticket = False
+                s_diff = float(info.get("share_diff", 0.0))
                 with self.hash_lock:
                     self.shares_found += 1
+                    if s_diff > self.best_diff:
+                        self.best_diff = s_diff
                     if info["is_btc_block"]:
                         self.btc_blocks_found += 1
                     if info["prevhash"] != self.last_ticket_prevhash:
@@ -334,11 +372,11 @@ class MinerEngine:
                     with self.hash_lock:
                         if ok:
                             self.tickets_sent += 1
-                        self.log_text = f"Пул принял шару! Билет BLT ({ans})"
+                        self.log_text = f"Пул принял шару (Diff {s_diff:.1f})! Билет ({ans})"
                         self.prog = 1.0
                         self.ticket_ready = True
                 else:
-                    self.log_text = f"Пул принял шару #{self.shares_found} (Diff {self.pool_diff:g})"
+                    self.log_text = f"Пул принял шару #{self.shares_found} (Diff {s_diff:.1f})"
                 self.save_stats()
             else:
                 err = msg.get("error")
@@ -352,6 +390,7 @@ class MinerEngine:
             p_sock, host = self.connect_pool()
             if not p_sock:
                 self.current_khs = 0.0
+                self.active_pool_name = "НЕТ СВЯЗИ"
                 self.log_text = "Все шлюзы BTC недоступны, повтор через 15 сек..."
                 self.save_stats()
                 for _ in range(15):
@@ -360,6 +399,7 @@ class MinerEngine:
                     time.sleep(1)
                 continue
             self.pool_sock = p_sock
+            self.active_pool_name = host
             self.pending_shares.clear()
             eng = "ARMv8 Crypto" if self.c_miner else "Python"
             self.log_text = f"Канал {host} | {eng} ({self.active_cores} яд.)"
@@ -375,8 +415,14 @@ class MinerEngine:
             except Exception:
                 continue
             buf = ""
+            last_rx = time.time()
             while self.running:
                 now = time.time()
+                if now - last_rx > 90.0:
+                    self.log_text = f"Таймаут пула {host} (>90с), смена сервера..."
+                    self.pool_idx = (self.pool_idx + 1) % len(POOLS)
+                    self.save_stats()
+                    break
                 if now - t0 >= 1.5:
                     self.update_thermal_guard()
                     with self.hash_lock:
@@ -397,6 +443,7 @@ class MinerEngine:
                     raw = p_sock.recv(4096).decode("utf-8", errors="ignore")
                     if not raw:
                         break
+                    last_rx = time.time()
                     buf += raw
                 except socket.timeout:
                     continue
@@ -418,8 +465,9 @@ class MinerEngine:
 
     def _on_share_found(self, prevhash, header, win_nonce, btc_target, job_id, en2, ntime):
         h_int = int.from_bytes(dsha(header)[::-1], "big")
-        if h_int > self.pool_target:
+        if h_int > self.pool_target or h_int <= 0:
             return
+        share_diff = round(DIFF1_TARGET / float(h_int), 2)
         is_btc_block = h_int <= btc_target
         if not self.pool_sock:
             return
@@ -431,6 +479,7 @@ class MinerEngine:
                     "prevhash": prevhash,
                     "header_hex": header.hex(),
                     "is_btc_block": is_btc_block,
+                    "share_diff": share_diff,
                 }
             n_hex = struct.pack("<I", win_nonce).hex()
             sub = json.dumps({
@@ -439,17 +488,30 @@ class MinerEngine:
                 "params": [self.wallet, job_id, en2, ntime, n_hex]
             }) + "\n"
             self.pool_sock.sendall(sub.encode())
-            self.log_text = f"Шара отправлена на пул (Diff {self.pool_diff:g}), ждём ответ..."
+            self.log_text = f"Шара (Diff {share_diff:.1f}) отправлена на пул, ждём ответ..."
             self.save_stats()
         except Exception:
             pass
+
+    def _build_job_prefix(self, job):
+        job_id, prevhash, cb1, cb2, branches, ver, nbits, ntime = job[:8]
+        btc_target = nbits_to_target(nbits)
+        en2 = f"{random.randint(0, 0xffffffff):08x}"[:self.en2_size * 2].ljust(self.en2_size * 2, "0")
+        merkle = dsha(bytes.fromhex(cb1 + self.en1 + en2 + cb2))
+        for b in branches:
+            merkle = dsha(merkle + bytes.fromhex(b))
+        prefix = bytes.fromhex(ver)[::-1] + swap32_hex(prevhash) + merkle + bytes.fromhex(ntime)[::-1] + bytes.fromhex(nbits)[::-1]
+        return prefix, btc_target, job_id, prevhash, en2, ntime
 
     def hash_worker_loop(self, tid):
         local_ver = -1
         prefix = b""
         btc_target = 0
         job_id = prevhash = en2 = ntime = ""
-        nonce = tid * 500_000_000
+        sector_size = 500_000_000
+        start_base = (tid * sector_size) & 0xffffffff
+        nonce = start_base
+        scanned = 0
         found_c = ctypes.c_uint32(0)
         while self.running:
             if tid >= self.effective_cores:
@@ -459,29 +521,34 @@ class MinerEngine:
             if not job or not self.en1:
                 time.sleep(0.05)
                 continue
-            if self.job_version != local_ver:
+            if self.job_version != local_ver or scanned >= sector_size:
                 local_ver = self.job_version
-                job_id, prevhash, cb1, cb2, branches, ver, nbits, ntime, _ = job
-                btc_target = nbits_to_target(nbits)
-                en2 = f"{random.randint(0, 0xffffffff):08x}"[:self.en2_size * 2].ljust(self.en2_size * 2, "0")
-                merkle = dsha(bytes.fromhex(cb1 + self.en1 + en2 + cb2))
-                for b in branches:
-                    merkle = dsha(merkle + bytes.fromhex(b))
-                prefix = bytes.fromhex(ver)[::-1] + swap32_hex(prevhash) + merkle + bytes.fromhex(ntime)[::-1] + bytes.fromhex(nbits)[::-1]
-                nonce = tid * 500_000_000
+                self.abort_c.value = 0
+                prefix, btc_target, job_id, prevhash, en2, ntime = self._build_job_prefix(job)
+                nonce = start_base
+                scanned = 0
             if self.c_miner:
                 batch = 4000000
                 found_c.value = 0
-                step = self.c_miner.mine_batch(prefix, nonce, batch, ctypes.c_uint64(self.target_hi64), ctypes.byref(found_c))
+                step = self.c_miner.mine_batch(
+                    prefix,
+                    nonce,
+                    batch,
+                    ctypes.c_uint64(self.target_hi64),
+                    ctypes.byref(self.abort_c),
+                    ctypes.byref(found_c),
+                )
                 if step > 0:
                     win_nonce = found_c.value
                     header = prefix + struct.pack("<I", win_nonce)
                     self._on_share_found(prevhash, header, win_nonce, btc_target, job_id, en2, ntime)
                     nonce = (win_nonce + 1) & 0xffffffff
+                    scanned += step
                     with self.hash_lock:
                         self.total_hashes += step
                 else:
                     nonce = (nonce + batch) & 0xffffffff
+                    scanned += batch
                     with self.hash_lock:
                         self.total_hashes += batch
             else:
@@ -489,6 +556,7 @@ class MinerEngine:
                     if not self.running or self.job_version != local_ver or tid >= self.effective_cores:
                         break
                     nonce = (nonce + 1) & 0xffffffff
+                    scanned += 1
                     header = prefix + struct.pack("<I", nonce)
                     if int.from_bytes(dsha(header)[::-1], "big") <= self.pool_target:
                         self._on_share_found(prevhash, header, nonce, btc_target, job_id, en2, ntime)
