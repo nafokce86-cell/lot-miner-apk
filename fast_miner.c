@@ -107,7 +107,7 @@ static inline int check_one_nonce(
 ) {
     uint32x4_t st1_0 = ms0;
     uint32x4_t st1_1 = ms1;
-    uint32x4_t tail_w0 = {t0, t1, t2, nonce};
+    uint32x4_t tail_w0 = {t0, t1, t2, __builtin_bswap32(nonce)};
     sha256_transform_vec(&st1_0, &st1_1, tail_w0, tail_w1, tail_w2, tail_w3);
 
     uint64_t h64 = sha256_second_hi64(st1_0, st1_1, blk2_w2, blk2_w3);
