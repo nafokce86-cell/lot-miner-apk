@@ -59,6 +59,42 @@ static inline void sha256_transform_vec(
     *state1 = vaddq_u32(s1, *state1);
 }
 
+static inline uint32_t sha256_second_w7(
+    uint32x4_t w0, uint32x4_t w1, uint32x4_t w2, uint32x4_t w3
+) {
+    uint32x4_t s0 = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au};
+    uint32x4_t s1 = {0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
+
+    SHA256_ROUND_4(s0, s1, w0, 0);
+    SHA256_ROUND_4(s0, s1, w1, 4);
+    SHA256_ROUND_4(s0, s1, w2, 8);
+    SHA256_ROUND_4(s0, s1, w3, 12);
+
+    SHA256_MSG_4(w0, w1, w2, w3); SHA256_ROUND_4(s0, s1, w0, 16);
+    SHA256_MSG_4(w1, w2, w3, w0); SHA256_ROUND_4(s0, s1, w1, 20);
+    SHA256_MSG_4(w2, w3, w0, w1); SHA256_ROUND_4(s0, s1, w2, 24);
+    SHA256_MSG_4(w3, w0, w1, w2); SHA256_ROUND_4(s0, s1, w3, 28);
+
+    SHA256_MSG_4(w0, w1, w2, w3); SHA256_ROUND_4(s0, s1, w0, 32);
+    SHA256_MSG_4(w1, w2, w3, w0); SHA256_ROUND_4(s0, s1, w1, 36);
+    SHA256_MSG_4(w2, w3, w0, w1); SHA256_ROUND_4(s0, s1, w2, 40);
+    SHA256_MSG_4(w3, w0, w1, w2); SHA256_ROUND_4(s0, s1, w3, 44);
+
+    SHA256_MSG_4(w0, w1, w2, w3); SHA256_ROUND_4(s0, s1, w0, 48);
+    SHA256_MSG_4(w1, w2, w3, w0); SHA256_ROUND_4(s0, s1, w1, 52);
+    SHA256_MSG_4(w2, w3, w0, w1); SHA256_ROUND_4(s0, s1, w2, 56);
+
+    uint32_t w60 = vgetq_lane_u32(vsha256su1q_u32(vsha256su0q_u32(w3, w0), w1, w2), 0);
+    uint32_t e = vgetq_lane_u32(s1, 0);
+    uint32_t f = vgetq_lane_u32(s1, 1);
+    uint32_t g = vgetq_lane_u32(s1, 2);
+    uint32_t h = vgetq_lane_u32(s1, 3);
+    uint32_t S1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
+    uint32_t ch = (e & f) ^ ((~e) & g);
+    uint32_t temp1 = h + S1 + ch + 0x90befffau + w60;
+    return __builtin_bswap32(temp1 + 0x5be0cd19u);
+}
+
 static inline uint32_t load_be32(const uint8_t *p) {
     uint32_t v = ((uint32_t)p[0]) |
                  ((uint32_t)p[1] << 8) |
@@ -70,7 +106,6 @@ static inline uint32_t load_be32(const uint8_t *p) {
 static inline int check_one_nonce(
     uint32x4_t ms0, uint32x4_t ms1,
     uint32_t t0, uint32_t t1, uint32_t t2, uint32_t nonce,
-    uint32x4_t iv0, uint32x4_t iv1,
     uint32x4_t tail_w1, uint32x4_t tail_w2, uint32x4_t tail_w3,
     uint32x4_t blk2_w2, uint32x4_t blk2_w3,
     uint32_t thresh_w7
@@ -80,11 +115,7 @@ static inline int check_one_nonce(
     uint32x4_t tail_w0 = {t0, t1, t2, __builtin_bswap32(nonce)};
     sha256_transform_vec(&st1_0, &st1_1, tail_w0, tail_w1, tail_w2, tail_w3);
 
-    uint32x4_t st2_0 = iv0;
-    uint32x4_t st2_1 = iv1;
-    sha256_transform_vec(&st2_0, &st2_1, st1_0, st1_1, blk2_w2, blk2_w3);
-
-    uint32_t w7 = __builtin_bswap32(vgetq_lane_u32(st2_1, 3));
+    uint32_t w7 = sha256_second_w7(st1_0, st1_1, blk2_w2, blk2_w3);
     return (w7 <= thresh_w7);
 }
 
@@ -102,8 +133,6 @@ uint32_t mine_batch(const uint8_t header76[76], uint32_t start_nonce, uint32_t c
     uint32_t t1 = load_be32(header76 + 68);
     uint32_t t2 = load_be32(header76 + 72);
 
-    const uint32x4_t iv0 = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au};
-    const uint32x4_t iv1 = {0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
     const uint32x4_t tail_w1 = {0x80000000u, 0u, 0u, 0u};
     const uint32x4_t tail_w2 = {0u, 0u, 0u, 0u};
     const uint32x4_t tail_w3 = {0u, 0u, 0u, 640u};
@@ -113,26 +142,26 @@ uint32_t mine_batch(const uint8_t header76[76], uint32_t start_nonce, uint32_t c
     uint32_t i = 0;
     for (; i + 4 <= count; i += 4) {
         uint32_t n0 = start_nonce + i;
-        if (check_one_nonce(ms0, ms1, t0, t1, t2, n0,     iv0, iv1, tail_w1, tail_w2, tail_w3, blk2_w2, blk2_w3, thresh_w7)) {
+        if (check_one_nonce(ms0, ms1, t0, t1, t2, n0,     tail_w1, tail_w2, tail_w3, blk2_w2, blk2_w3, thresh_w7)) {
             *found_nonce = n0;
             return i + 1;
         }
-        if (check_one_nonce(ms0, ms1, t0, t1, t2, n0 + 1, iv0, iv1, tail_w1, tail_w2, tail_w3, blk2_w2, blk2_w3, thresh_w7)) {
+        if (check_one_nonce(ms0, ms1, t0, t1, t2, n0 + 1, tail_w1, tail_w2, tail_w3, blk2_w2, blk2_w3, thresh_w7)) {
             *found_nonce = n0 + 1;
             return i + 2;
         }
-        if (check_one_nonce(ms0, ms1, t0, t1, t2, n0 + 2, iv0, iv1, tail_w1, tail_w2, tail_w3, blk2_w2, blk2_w3, thresh_w7)) {
+        if (check_one_nonce(ms0, ms1, t0, t1, t2, n0 + 2, tail_w1, tail_w2, tail_w3, blk2_w2, blk2_w3, thresh_w7)) {
             *found_nonce = n0 + 2;
             return i + 3;
         }
-        if (check_one_nonce(ms0, ms1, t0, t1, t2, n0 + 3, iv0, iv1, tail_w1, tail_w2, tail_w3, blk2_w2, blk2_w3, thresh_w7)) {
+        if (check_one_nonce(ms0, ms1, t0, t1, t2, n0 + 3, tail_w1, tail_w2, tail_w3, blk2_w2, blk2_w3, thresh_w7)) {
             *found_nonce = n0 + 3;
             return i + 4;
         }
     }
     for (; i < count; i++) {
         uint32_t n = start_nonce + i;
-        if (check_one_nonce(ms0, ms1, t0, t1, t2, n, iv0, iv1, tail_w1, tail_w2, tail_w3, blk2_w2, blk2_w3, thresh_w7)) {
+        if (check_one_nonce(ms0, ms1, t0, t1, t2, n, tail_w1, tail_w2, tail_w3, blk2_w2, blk2_w3, thresh_w7)) {
             *found_nonce = n;
             return i + 1;
         }
