@@ -127,7 +127,6 @@ def _get_native_lib_dir():
         pass
     return None
 
-
 def load_c_miner():
     try:
         lib_dir = _get_native_lib_dir()
@@ -164,6 +163,7 @@ def load_gpu_miner():
         lib.gpu_prepare.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
         lib.gpu_prepare.restype = ctypes.c_int
         lib.gpu_mine_batch.argtypes = [
+            ctypes.POINTER(ctypes.c_uint32),
             ctypes.POINTER(ctypes.c_uint32),
             ctypes.c_uint32,
             ctypes.c_uint32,
@@ -697,6 +697,7 @@ class MinerEngine:
         local_ver = -1
         prefix = b""
         ms_arr = (ctypes.c_uint32 * 8)()
+        k_arr = (ctypes.c_uint32 * 64)(*SHA256_K_PY)
         t0 = t1 = t2 = 0
         btc_target = 0
         job_id = prevhash = en2 = ntime = ""
@@ -729,7 +730,7 @@ class MinerEngine:
             found_gpu.value = 0
 
             hit = self.gpu_miner.gpu_mine_batch(
-                ms_arr, t0, t1, t2, nonce, groups, thresh_w7, ctypes.byref(found_gpu)
+                ms_arr, k_arr, t0, t1, t2, nonce, groups, thresh_w7, ctypes.byref(found_gpu)
             )
             with self.hash_lock:
                 self.total_hashes += batch_hashes
