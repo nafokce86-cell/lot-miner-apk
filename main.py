@@ -125,7 +125,7 @@ def set_android_background_mode(enable: bool, ask_battery: bool = False):
         activity = PythonActivity.mActivity
         Context = autoclass("android.content.Context")
         PowerManager = autoclass("android.os.PowerManager")
-        ServiceClass = autoclass("org.lotnetwork.bltminer.ServiceMinerservice")
+        ServiceClass = autoclass("org.lotnetwork.lotminer.ServiceMinerservice")
         if enable:
             try:
                 from android.permissions import request_permissions, Permission
@@ -470,6 +470,7 @@ class PowerSupplyButton(ButtonBehavior, InstrumentPanel):
 
 class LOTMinerApp(App):
     def build(self):
+        self.title = "Bitcoin Lucky Terminal"
         self.running = False
         self._grace_until = 0.0
         self.core_choices = [1, 4, 8]
@@ -504,7 +505,7 @@ class LOTMinerApp(App):
         row1.add_widget(self.mod_shares)
         row1.add_widget(self.mod_tickets)
         self.mod_blocks = MetricModule("СОЛО-БЛОКИ BTC", "0", val_color=(1.0, 0.55, 0.45, 1), led=(0.95, 0.35, 0.28, 0.9), size_hint_x=0.44)
-        self.mod_won = MetricModule("РЕЕСТР БАЛАНСА BLT", "0 LOT", val_color=(1.0, 0.84, 0.32, 1), led=(1.0, 0.72, 0.18, 1.0), size_hint_x=0.56)
+        self.mod_won = MetricModule("РЕЕСТР БАЛАНСА BLT", "0 BLT", val_color=(1.0, 0.84, 0.32, 1), led=(1.0, 0.72, 0.18, 1.0), size_hint_x=0.56)
         row2.add_widget(self.mod_blocks)
         row2.add_widget(self.mod_won)
         self.mod_pool = MetricModule("АКТИВНЫЙ ПУЛ", "ОЖИДАНИЕ", val_color=(0.42, 0.88, 0.98, 1), led=(0.35, 0.82, 0.95, 0.9), size_hint_x=0.46)
@@ -598,6 +599,7 @@ class LOTMinerApp(App):
             self.wallet_slot.set_style((0.060, 0.070, 0.088, 0.96), (0.32, 0.36, 0.44, 0.90), (0.45, 0.50, 0.58, 0.8))
             self.mod_speed.set_style((0.065, 0.075, 0.095, 0.96), (0.26, 0.30, 0.38, 0.90), (0.45, 0.50, 0.58, 0.8))
 
+
     def send_service_cmd(self, payload: dict):
         try:
             payload["ts"] = time.time()
@@ -678,7 +680,7 @@ class LOTMinerApp(App):
         bat_temp = float(st.get("bat_temp", 0.0))
         bat_pct = int(st.get("bat_pct", 100))
         active_pool = str(st.get("active_pool", "ОЖИДАНИЕ"))
-        best_diff = float(st.get("best_diff", 0.0))
+        best_diff = str(st.get("best_diff_fmt", "0"))
         up_s = int(st.get("uptime_sec", 0))
         active_peers = st.get("active_peers", [])
         recent_tickets = st.get("recent_tickets", [])
@@ -699,7 +701,7 @@ class LOTMinerApp(App):
             tickets_txt = "• Розыгрышей пока не зафиксировано"
         summary = (
             f"Мой узел BLT: {my_addr} | Блок: #{lot_h}\n"
-            f"Пул: {active_pool} | Best Diff: {best_diff:.2f}\n"
+            f"Пул: {active_pool} | Best Diff: {best_diff}\n"
             f"Статус: {pot_status} | В кубышке: {pot_cnt} уч.\n"
             f"Удача: x{luck:.2f} | АКБ: {bat_temp}°C ({bat_pct}%) | {self.thermal_mode}\n\n"
             f"АКТИВНЫЕ УЗЛЫ ({peers_cnt + 1}):\n{peers_txt}\n\n"
@@ -738,7 +740,7 @@ class LOTMinerApp(App):
             spd_s = f"{kh_v / 1000.0:.2f} MH/s" if kh_v >= 1000.0 else f"{kh_v:.1f} kH/s"
             rep_txt = (
                 f"BLT Test | {self.thermal_mode} | {self.active_cores} яд. | {spd_s} | "
-                f"Пул: {active_pool} | Шар: {st.get('shares_found', 0)} | BestDiff: {best_diff:.2f} | "
+                f"Пул: {active_pool} | Шар: {st.get('pool_shares_sent', 0)} | BestDiff: {best_diff} | "
                 f"Билетов: {st.get('tickets_sent', 0)} | АКБ: {bat_temp}°C | Uptime: {up_s // 60}м"
             )
             Clipboard.copy(rep_txt)
@@ -801,7 +803,7 @@ class LOTMinerApp(App):
         except Exception:
             pass
         if self.fb_engine is None:
-            self.fb_engine = MinerEngine(data_dir=get_android_data_dir(), client_tag="BLT_Chip_HW/4.0")
+            self.fb_engine = MinerEngine(data_dir=get_android_data_dir(), client_tag="NerdMinerV2")
         self.fb_engine.start_mining(wallet, self.active_cores, thermal_mode=self.thermal_mode)
 
     def full_exit(self, _instance):
@@ -811,13 +813,6 @@ class LOTMinerApp(App):
             self.fb_engine.stop_mining()
         set_android_background_mode(False)
         App.get_running_app().stop()
-
-    def _fmt_diff(self, val: float) -> str:
-        if val >= 1_000_000:
-            return f"{val / 1_000_000.0:.2f}M"
-        if val >= 1_000:
-            return f"{val / 1_000.0:.2f}K"
-        return f"{val:.1f}"
 
     def _fmt_uptime(self, sec: int) -> str:
         if sec <= 0:
@@ -848,7 +843,7 @@ class LOTMinerApp(App):
                 self.mod_speed.val_lbl.text = f"{kh / 1000.0:.2f} MH/s" if kh >= 1000.0 else f"{kh:.1f} kH/s"
             else:
                 self.mod_speed.val_lbl.text = "0.0 kH/s"
-            new_shares = int(st.get("shares_found", 0))
+            new_shares = int(st.get("pool_shares_sent", 0))
             prev_sh = getattr(self, "_prev_srv_shares", 0)
             if new_shares > prev_sh and prev_sh > 0:
                 self.chip_widget.trigger_share_wave()
@@ -856,9 +851,9 @@ class LOTMinerApp(App):
             self.mod_tickets.val_lbl.text = str(st.get("tickets_sent", 0))
             self.mod_shares.val_lbl.text = str(new_shares)
             self.mod_blocks.val_lbl.text = str(st.get("btc_blocks_found", 0))
-            self.mod_won.val_lbl.text = f"{st.get('won_lot', 0)} LOT"
+            self.mod_won.val_lbl.text = f"{st.get('won_lot', 0)} BLT"
             self.mod_pool.val_lbl.text = str(st.get("active_pool", "ОЖИДАНИЕ"))
-            self.mod_diff.val_lbl.text = self._fmt_diff(float(st.get("best_diff", 0.0)))
+            self.mod_diff.val_lbl.text = str(st.get("best_diff_fmt", "0.0"))
             self.mod_uptime.val_lbl.text = self._fmt_uptime(int(st.get("uptime_sec", 0)))
             peers_cnt = int(st.get("peers_cnt", 0))
             self.node_btn.text = f"P2P:{peers_cnt + 1}"
