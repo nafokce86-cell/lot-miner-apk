@@ -15,15 +15,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Cache Buildozer packages & SDK
+      - name: Cache Buildozer packages
         uses: actions/cache@v4
         with:
-          path: |
-            .buildozer
-            /home/user/.buildozer
-          key: buildozer-arm64-${{ hashFiles('buildozer.spec') }}-v1
+          path: .buildozer/android/platform/build-arm64-v8a/packages
+          key: buildozer-pkgs-${{ hashFiles('buildozer.spec') }}-v2
           restore-keys: |
-            buildozer-arm64-
+            buildozer-pkgs-
 
       - name: Fix Buildozer build-tools version
         run: python3 -c "import buildozer.targets.android as a, pathlib; p = pathlib.Path(a.__file__); p.write_text(p.read_text().replace('sorted(available_v_build_tools)[-1]', '__import__(\"packaging.version\").version.Version(\"33.0.2\")'))"
