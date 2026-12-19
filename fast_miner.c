@@ -59,42 +59,6 @@ static inline void sha256_transform_vec(
     *state1 = vaddq_u32(s1, *state1);
 }
 
-static inline uint32_t sha256_second_w7(
-    uint32x4_t w0, uint32x4_t w1, uint32x4_t w2, uint32x4_t w3
-) {
-    uint32x4_t s0 = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au};
-    uint32x4_t s1 = {0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
-
-    SHA256_ROUND_4(s0, s1, w0, 0);
-    SHA256_ROUND_4(s0, s1, w1, 4);
-    SHA256_ROUND_4(s0, s1, w2, 8);
-    SHA256_ROUND_4(s0, s1, w3, 12);
-
-    SHA256_MSG_4(w0, w1, w2, w3); SHA256_ROUND_4(s0, s1, w0, 16);
-    SHA256_MSG_4(w1, w2, w3, w0); SHA256_ROUND_4(s0, s1, w1, 20);
-    SHA256_MSG_4(w2, w3, w0, w1); SHA256_ROUND_4(s0, s1, w2, 24);
-    SHA256_MSG_4(w3, w0, w1, w2); SHA256_ROUND_4(s0, s1, w3, 28);
-
-    SHA256_MSG_4(w0, w1, w2, w3); SHA256_ROUND_4(s0, s1, w0, 32);
-    SHA256_MSG_4(w1, w2, w3, w0); SHA256_ROUND_4(s0, s1, w1, 36);
-    SHA256_MSG_4(w2, w3, w0, w1); SHA256_ROUND_4(s0, s1, w2, 40);
-    SHA256_MSG_4(w3, w0, w1, w2); SHA256_ROUND_4(s0, s1, w3, 44);
-
-    SHA256_MSG_4(w0, w1, w2, w3); SHA256_ROUND_4(s0, s1, w0, 48);
-    SHA256_MSG_4(w1, w2, w3, w0); SHA256_ROUND_4(s0, s1, w1, 52);
-    SHA256_MSG_4(w2, w3, w0, w1); SHA256_ROUND_4(s0, s1, w2, 56);
-
-    uint32_t w60 = vgetq_lane_u32(vsha256su1q_u32(vsha256su0q_u32(w3, w0), w1, w2), 0);
-    uint32_t e = vgetq_lane_u32(s1, 0);
-    uint32_t f = vgetq_lane_u32(s1, 1);
-    uint32_t g = vgetq_lane_u32(s1, 2);
-    uint32_t h = vgetq_lane_u32(s1, 3);
-    uint32_t S1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    uint32_t ch = (e & f) ^ ((~e) & g);
-    uint32_t temp1 = h + S1 + ch + 0x90befffau + w60;
-    return __builtin_bswap32(temp1 + 0x5be0cd19u);
-}
-
 static inline uint32_t load_be32(const uint8_t *p) {
     uint32_t v = ((uint32_t)p[0]) |
                  ((uint32_t)p[1] << 8) |
@@ -115,7 +79,11 @@ static inline int check_one_nonce(
     uint32x4_t tail_w0 = {t0, t1, t2, __builtin_bswap32(nonce)};
     sha256_transform_vec(&st1_0, &st1_1, tail_w0, tail_w1, tail_w2, tail_w3);
 
-    uint32_t w7 = sha256_second_w7(st1_0, st1_1, blk2_w2, blk2_w3);
+    uint32x4_t st2_0 = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au};
+    uint32x4_t st2_1 = {0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
+    sha256_transform_vec(&st2_0, &st2_1, st1_0, st1_1, blk2_w2, blk2_w3);
+
+    uint32_t w7 = __builtin_bswap32(vgetq_lane_u32(st2_1, 3));
     return (w7 <= thresh_w7);
 }
 
@@ -168,3 +136,4 @@ uint32_t mine_batch(const uint8_t header76[76], uint32_t start_nonce, uint32_t c
     }
     return 0;
 }
+
