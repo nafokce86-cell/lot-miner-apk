@@ -166,6 +166,7 @@ def set_android_background_mode(enable: bool, ask_battery: bool = False):
     except Exception:
         pass
 
+
 class CryptoChipWidget(Widget):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -518,6 +519,7 @@ class LOTMinerApp(App):
         rack.add_widget(row2)
         rack.add_widget(row3)
         screen.add_widget(rack)
+
 
         self.wallet_slot = InstrumentPanel(
             orientation="vertical", bg=(0.060, 0.070, 0.088, 0.96), border=(0.32, 0.36, 0.44, 0.90),
