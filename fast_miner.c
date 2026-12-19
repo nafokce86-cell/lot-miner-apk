@@ -101,7 +101,7 @@ uint32_t mine_batch(const uint8_t header76[76], uint32_t start_nonce, uint32_t c
         sha256_transform_vec(&st2_0, &st2_1, st1_0, st1_1, blk2_w2, blk2_w3);
 
         uint32_t w7 = __builtin_bswap32(vgetq_lane_u32(st2_1, 3));
-        if ((w7 & 0xffff0000u) == 0 && ((w7 >> 8) & 0xffu) < 16u) {
+        if ((w7 & 0xffff0000u) == 0) {
             *found_nonce = nonce;
             return i + 1;
         }
