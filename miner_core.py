@@ -19,6 +19,43 @@ POOLS = [
 DIFF1_TARGET = 0x00000000FFFF0000000000000000000000000000000000000000000000000000
 dsha = lambda b: hashlib.sha256(hashlib.sha256(b).digest()).digest()
 
+SHA256_IV = (
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+)
+
+SHA256_K_PY = (
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+)
+
+def _rotr32(x, n):
+    return ((x >> n) | (x << (32 - n))) & 0xFFFFFFFF
+
+def compute_midstate64(block64: bytes):
+    w = list(struct.unpack(">16I", block64))
+    for i in range(16, 64):
+        s0 = _rotr32(w[i - 15], 7) ^ _rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3)
+        s1 = _rotr32(w[i - 2], 17) ^ _rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10)
+        w.append((w[i - 16] + s0 + w[i - 7] + s1) & 0xFFFFFFFF)
+    a, b, c, d, e, f, g, h = SHA256_IV
+    for i in range(64):
+        S1 = _rotr32(e, 6) ^ _rotr32(e, 11) ^ _rotr32(e, 25)
+        ch = (e & f) ^ ((~e) & g)
+        t1 = (h + S1 + ch + SHA256_K_PY[i] + w[i]) & 0xFFFFFFFF
+        S0 = _rotr32(a, 2) ^ _rotr32(a, 13) ^ _rotr32(a, 22)
+        maj = (a & b) ^ (a & c) ^ (b & c)
+        t2 = (S0 + maj) & 0xFFFFFFFF
+        h, g, f, e = g, f, e, (d + t1) & 0xFFFFFFFF
+        d, c, b, a = c, b, a, (t1 + t2) & 0xFFFFFFFF
+    return tuple((SHA256_IV[idx] + val) & 0xFFFFFFFF for idx, val in enumerate((a, b, c, d, e, f, g, h)))
+
 def get_android_data_dir() -> str:
     try:
         from jnius import autoclass
@@ -74,19 +111,28 @@ def get_battery_telemetry():
     except Exception:
         return 0.0, 100, True
 
-def load_c_miner():
+def _get_native_lib_dir():
     try:
         from jnius import autoclass
-        lib_dir = None
         try:
             PythonService = autoclass("org.kivy.android.PythonService")
             if PythonService.mService:
-                lib_dir = PythonService.mService.getApplicationInfo().nativeLibraryDir
+                return PythonService.mService.getApplicationInfo().nativeLibraryDir
         except Exception:
             pass
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        if PythonActivity.mActivity:
+            return PythonActivity.mActivity.getApplicationInfo().nativeLibraryDir
+    except Exception:
+        pass
+    return None
+
+
+def load_c_miner():
+    try:
+        lib_dir = _get_native_lib_dir()
         if not lib_dir:
-            PythonActivity = autoclass("org.kivy.android.PythonActivity")
-            lib_dir = PythonActivity.mActivity.getApplicationInfo().nativeLibraryDir
+            return None
         so_path = os.path.join(lib_dir, "libfast_miner.so")
         lib = ctypes.CDLL(so_path)
         lib.mine_batch.argtypes = [
@@ -100,6 +146,39 @@ def load_c_miner():
         return lib
     except Exception:
         return None
+
+def load_gpu_miner():
+    try:
+        lib_dir = _get_native_lib_dir()
+        if not lib_dir:
+            return None
+        so_path = os.path.join(lib_dir, "libvulkan_miner.so")
+        spv_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sha256.spv")
+        if not (os.path.exists(so_path) and os.path.exists(spv_path)):
+            return None
+        with open(spv_path, "rb") as f:
+            spv_bytes = f.read()
+        if not spv_bytes:
+            return None
+        lib = ctypes.CDLL(so_path)
+        lib.gpu_prepare.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+        lib.gpu_prepare.restype = ctypes.c_int
+        lib.gpu_mine_batch.argtypes = [
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.gpu_mine_batch.restype = ctypes.c_uint32
+        if lib.gpu_prepare(spv_bytes, len(spv_bytes)) == 1:
+            return lib
+    except Exception:
+        pass
+    return None
 
 def swap32_hex(h: str) -> bytes:
     b = bytes.fromhex(h)
@@ -146,6 +225,8 @@ class MinerEngine:
         self.bat_pct = 100
         self.bat_plugged = True
         self.thermal_state = "OK"
+        self.gpu_active = False
+        self.gpu_throttle_ms = 0.002
         self.tickets_sent = 0
         self.shares_found = 0
         self.pool_shares_sent = 0
@@ -168,6 +249,7 @@ class MinerEngine:
         self.pool_sock = None
         self.last_ticket_prevhash = ""
         self.c_miner = load_c_miner()
+        self.gpu_miner = load_gpu_miner()
         self._load_saved_state()
         self.p2p = MobileP2PNode(data_dir=self.data_dir)
         start_mobile_p2p_server(self.p2p, port=8545)
@@ -194,6 +276,22 @@ class MinerEngine:
         mode = self.thermal_mode
         target = self.active_cores
         state = "OK"
+
+        if self.gpu_miner is None:
+            self.gpu_active = False
+        elif mode == "FARM":
+            if temp_c >= 44.5 or (not self.gpu_active and temp_c > 40.5):
+                self.gpu_active = False
+            else:
+                self.gpu_active = True
+                self.gpu_throttle_ms = 0.010 if temp_c >= 42.5 else 0.002
+        else:
+            power_ok = plugged or (pct > 40)
+            if (not power_ok) or temp_c >= 39.5 or (not self.gpu_active and temp_c > 35.5):
+                self.gpu_active = False
+            else:
+                self.gpu_active = True
+                self.gpu_throttle_ms = 0.012 if temp_c >= 38.0 else 0.004
 
         if mode == "FARM":
             if temp_c >= 51.0 or (self.thermal_state == "PAUSE" and temp_c > 43.0):
@@ -236,6 +334,7 @@ class MinerEngine:
                 cd_until = int(acc.get("cooldown_until_btc", 0)) if acc else 0
                 btc_h = int(self.p2p.last_btc_height)
                 recent_tk = list(self.p2p.recent_tickets[:8])
+            eng_tag = "CPU+GPU Vulkan" if self.gpu_active else ("ARMv8 Crypto" if self.c_miner else "Python")
             with self.hash_lock:
                 data = {
                     "running": self.running,
@@ -245,6 +344,7 @@ class MinerEngine:
                     "effective_cores": self.effective_cores,
                     "thermal_mode": self.thermal_mode,
                     "thermal_state": self.thermal_state,
+                    "gpu_active": self.gpu_active,
                     "bat_temp": self.bat_temp,
                     "bat_pct": self.bat_pct,
                     "bat_plugged": self.bat_plugged,
@@ -269,7 +369,7 @@ class MinerEngine:
                     "prog": self.prog,
                     "ticket_ready": self.ticket_ready,
                     "last_ticket_prevhash": self.last_ticket_prevhash,
-                    "engine": "ARMv8 Crypto 4x" if self.c_miner else "Python",
+                    "engine": eng_tag,
                     "ts": time.time(),
                 }
             tmp = self.stats_file + ".tmp"
@@ -289,14 +389,18 @@ class MinerEngine:
         self.update_thermal_guard()
         self.running = True
         self.active_pool = "ПОИСК ШЛЮЗА..."
-        self.log_text = f"Питание подано ({cores} яд. | {self.thermal_mode})..."
+        gpu_lbl = " + GPU" if self.gpu_miner else ""
+        self.log_text = f"Питание подано ({cores} яд.{gpu_lbl} | {self.thermal_mode})..."
         self.save_stats()
         threading.Thread(target=self.pool_reader_loop, daemon=True).start()
         for tid in range(self.active_cores):
             threading.Thread(target=self.hash_worker_loop, args=(tid,), daemon=True).start()
+        if self.gpu_miner:
+            threading.Thread(target=self.gpu_worker_loop, daemon=True).start()
 
     def stop_mining(self):
         self.running = False
+        self.gpu_active = False
         self.current_khs = 0.0
         self.prog = 0.0
         self.ticket_ready = False
@@ -360,7 +464,7 @@ class MinerEngine:
             self.active_pool = pool_endpoint
             self.pool_difficulty = 1.0
             self.pool_target = diff_to_target(1.0)
-            eng = "ARMv8 Crypto 4x" if self.c_miner else "Python"
+            eng = "CPU+GPU Vulkan" if self.gpu_active else ("ARMv8 Crypto" if self.c_miner else "Python")
             self.log_text = f"Подключен: {pool_endpoint} | {eng}"
             self.prog = 0.05
             self.save_stats()
@@ -396,7 +500,7 @@ class MinerEngine:
                     if self.thermal_state == "PAUSE":
                         self.log_text = f"ПАУЗА ЗАЩИТЫ ({self.bat_temp}°C | {self.bat_pct}%) — охлаждение..."
                     elif self.thermal_state == "THROTTLE":
-                        self.log_text = f"ЗАЩИТА {self.thermal_mode}: 1 ядро ({self.bat_temp}°C | {self.bat_pct}%)"
+                        self.log_text = f"ЗАЩИТА {self.thermal_mode}: 1 ядро CPU ({self.bat_temp}°C | {self.bat_pct}%)"
                     self.save_stats()
 
                 try:
@@ -507,7 +611,7 @@ class MinerEngine:
                 self.ticket_ready = True
             self.save_stats()
 
-    def _build_work_prefix(self, job, tid):
+    def _build_work_prefix(self, job, tid, is_gpu=False):
         job_id, prevhash, cb1, cb2, branches, ver, nbits, ntime, _ = job
         btc_target = nbits_to_target(nbits)
         en2_len = max(1, self.en2_size)
@@ -523,6 +627,8 @@ class MinerEngine:
             + bytes.fromhex(ntime)[::-1]
             + bytes.fromhex(nbits)[::-1]
         )
+        if is_gpu:
+            return prefix, btc_target, job_id, prevhash, en2_hex, ntime, 0, 0xFFFFFFFF
         total_cores = max(1, self.active_cores)
         slice_size = 0xFFFFFFFF // total_cores
         start_nonce = tid * slice_size
@@ -586,3 +692,52 @@ class MinerEngine:
                 with self.hash_lock:
                     self.total_hashes += 15000
                 time.sleep(0.001)
+
+    def gpu_worker_loop(self):
+        local_ver = -1
+        prefix = b""
+        ms_arr = (ctypes.c_uint32 * 8)()
+        t0 = t1 = t2 = 0
+        btc_target = 0
+        job_id = prevhash = en2 = ntime = ""
+        nonce = 0
+        found_gpu = ctypes.c_uint32(0)
+        groups = 4096
+        batch_hashes = groups * 64
+
+        while self.running:
+            if not self.gpu_active:
+                time.sleep(0.5)
+                continue
+            job = self.current_job
+            if not job or not self.en1:
+                time.sleep(0.05)
+                continue
+
+            if self.job_version != local_ver or nonce + batch_hashes >= 0xFFFFFFFF:
+                local_ver = self.job_version
+                prefix, btc_target, job_id, prevhash, en2, ntime, nonce, _ = self._build_work_prefix(job, 0, is_gpu=True)
+                ms = compute_midstate64(prefix[:64])
+                for i in range(8):
+                    ms_arr[i] = ms[i]
+                t0, t1, t2 = struct.unpack(">3I", prefix[64:76])
+
+            c_target = max(self.pool_target, diff_to_target(max(1.0, self.best_difficulty)))
+            if prevhash != self.last_ticket_prevhash:
+                c_target = max(c_target, DIFF1_TARGET)
+            thresh_w7 = target_to_w7_thresh(c_target)
+            found_gpu.value = 0
+
+            hit = self.gpu_miner.gpu_mine_batch(
+                ms_arr, t0, t1, t2, nonce, groups, thresh_w7, ctypes.byref(found_gpu)
+            )
+            with self.hash_lock:
+                self.total_hashes += batch_hashes
+
+            if hit > 0:
+                win_nonce = found_gpu.value
+                header = prefix + struct.pack("<I", win_nonce)
+                self._on_share_found(prevhash, header, win_nonce, btc_target, job_id, en2, ntime)
+
+            nonce += batch_hashes
+            time.sleep(self.gpu_throttle_ms)
