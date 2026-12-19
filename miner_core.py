@@ -10,7 +10,7 @@ import time
 from lot_p2p import MobileP2PNode, start_mobile_p2p_server
 
 POOLS = [
-    ("public-pool.io", 21496),
+    ("public-pool.io", 3333),
     ("pool.nerdminers.org", 3333),
     ("stratum.sololuck.io", 3335),
     ("solo.ckpool.org", 3333),
@@ -18,6 +18,7 @@ POOLS = [
 
 DIFF1_TARGET = 0x00000000FFFF0000000000000000000000000000000000000000000000000000
 dsha = lambda b: hashlib.sha256(hashlib.sha256(b).digest()).digest()
+
 
 def get_android_data_dir() -> str:
     try:
@@ -40,6 +41,7 @@ def get_android_data_dir() -> str:
     base = os.path.abspath(".")
     os.makedirs(base, exist_ok=True)
     return base
+
 
 def get_battery_telemetry():
     try:
@@ -74,6 +76,7 @@ def get_battery_telemetry():
     except Exception:
         return 0.0, 100, True
 
+
 def load_c_miner():
     try:
         from jnius import autoclass
@@ -100,18 +103,22 @@ def load_c_miner():
     except Exception:
         return None
 
+
 def swap32_hex(h: str) -> bytes:
     b = bytes.fromhex(h)
     return b"".join(b[i:i + 4][::-1] for i in range(0, len(b), 4))
+
 
 def nbits_to_target(nbits_hex: str) -> int:
     b = bytes.fromhex(nbits_hex)
     return int.from_bytes(b[1:], "big") * (1 << (8 * (b[0] - 3)))
 
+
 def diff_to_target(diff: float) -> int:
     if diff <= 0:
         return DIFF1_TARGET
     return int(DIFF1_TARGET / diff)
+
 
 def format_diff(val: float) -> str:
     if val <= 0:
@@ -122,10 +129,10 @@ def format_diff(val: float) -> str:
     return f"{val:.1f}"
 
 class MinerEngine:
-    def __init__(self, data_dir=None, client_tag="NerdMinerV2/LOT-3.8"):
+    def __init__(self, data_dir=None, client_tag="NerdMinerV2"):
         self.data_dir = data_dir or get_android_data_dir()
         os.makedirs(self.data_dir, exist_ok=True)
-        self.client_tag = client_tag
+        self.client_tag = "NerdMinerV2"
         self.cfg_file = os.path.join(self.data_dir, "lot_cfg.json")
         self.stats_file = os.path.join(self.data_dir, "lot_miner_stats.json")
         self.cmd_file = os.path.join(self.data_dir, "lot_miner_cmd.json")
@@ -560,7 +567,7 @@ class MinerEngine:
                     nonce += 1
                     header = prefix + struct.pack("<I", nonce)
                     h = dsha(header)[::-1]
-                    if h[0] == 0 and h[1] == 0 and h[2] < 16:
+                    if h[0] == 0 and h[1] == 0:
                         self._on_share_found(prevhash, header, nonce, btc_target, job_id, en2, ntime)
                 with self.hash_lock:
                     self.total_hashes += 15000
