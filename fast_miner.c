@@ -59,7 +59,7 @@ static inline void sha256_transform_vec(
     *state1 = vaddq_u32(s1, *state1);
 }
 
-static inline uint64_t sha256_second_hi64(
+static inline uint64_t sha256_second_btc_hi64(
     uint32x4_t w0, uint32x4_t w1, uint32x4_t w2, uint32x4_t w3
 ) {
     uint32x4_t s0 = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au};
@@ -85,9 +85,11 @@ static inline uint64_t sha256_second_hi64(
     SHA256_MSG_4(w2, w3, w0, w1); SHA256_ROUND_4(s0, s1, w2, 56);
     SHA256_MSG_4(w3, w0, w1, w2); SHA256_ROUND_4(s0, s1, w3, 60);
 
-    uint32_t hi32 = vgetq_lane_u32(s0, 0) + 0x6a09e667u;
-    uint32_t lo32 = vgetq_lane_u32(s0, 1) + 0xbb67ae85u;
-    return ((uint64_t)hi32 << 32) | (uint64_t)lo32;
+    uint32_t h7 = vgetq_lane_u32(s1, 3) + 0x5be0cd19u;
+    uint32_t h6 = vgetq_lane_u32(s1, 2) + 0x1f83d9abu;
+    uint32_t btc_hi32 = __builtin_bswap32(h7);
+    uint32_t btc_lo32 = __builtin_bswap32(h6);
+    return ((uint64_t)btc_hi32 << 32) | (uint64_t)btc_lo32;
 }
 
 static inline uint32_t load_be32(const uint8_t *p) {
@@ -110,7 +112,7 @@ static inline int check_one_nonce(
     uint32x4_t tail_w0 = {t0, t1, t2, __builtin_bswap32(nonce)};
     sha256_transform_vec(&st1_0, &st1_1, tail_w0, tail_w1, tail_w2, tail_w3);
 
-    uint64_t h64 = sha256_second_hi64(st1_0, st1_1, blk2_w2, blk2_w3);
+    uint64_t h64 = sha256_second_btc_hi64(st1_0, st1_1, blk2_w2, blk2_w3);
     return (h64 <= thresh_hi64);
 }
 
