@@ -135,6 +135,242 @@ def format_diff(val: float) -> str:
         return f"{val:.2f}"
     return f"{val:.4f}"
 
+class MinerEngine:
+    def __init__(self, data_dir=None, client_tag="NerdMinerV2"):
+        self.data_dir = data_dir or get_android_data_dir()
+        os.makedirs(self.data_dir, exist_ok=True)
+        self.client_tag = client_tag or "NerdMinerV2"
+        self.cfg_file = os.path.join(self.data_dir, "lot_cfg.json")
+        self.stats_file = os.path.join(self.data_dir, "lot_miner_stats.json")
+        self.cmd_file = os.path.join(self.data_dir, "lot_miner_cmd.json")
+        self.running = False
+        self.wallet = ""
+        self.worker_name = ""
+        self.active_cores = 4
+        self.effective_cores = 4
+        self.thermal_mode = "ECO"
+        self.bat_temp = 0.0
+        self.bat_pct = 100
+        self.bat_plugged = True
+        self.thermal_state = "OK"
+        self.tickets_sent = 0
+        self.shares_found = 0
+        self.pool_shares_sent = 0
+        self.btc_blocks_found = 0
+        self.best_difficulty = 0.0
+        self.start_ts = 0.0
+        self.pool_idx = 0
+        self.total_hashes = 0
+        self.current_khs = 0.0
+        self.active_pool = "ОЖИДАНИЕ"
+        self.log_text = "Контроллер BLT в режиме ожидания. Подайте питание."
+        self.prog = 0.0
+        self.ticket_ready = False
+        self.hash_lock = threading.Lock()
+        self.sock_lock = threading.Lock()
+        self.current_job = None
+        self.job_version = 0
+        self.pool_difficulty = 1.0
+        self.pool_target = diff_to_target(1.0)
+        self.en1 = ""
+        self.en2_size = 4
+        self.en2_counter = random.randint(1, 0xFFFF)
+        self.subscribed = False
+        self.authorized = False
+        self.submit_seq = 100
+        self.pending_submits = {}
+        self.pool_sock = None
+        self.last_ticket_prevhash = ""
+        self.c_miner = load_c_miner()
+        self._load_saved_state()
+        self.p2p = MobileP2PNode(data_dir=self.data_dir)
+        start_mobile_p2p_server(self.p2p, port=8545)
+
+    def _load_saved_state(self):
+        try:
+            if os.path.exists(self.stats_file):
+                with open(self.stats_file, "r", encoding="utf-8") as f:
+                    st = json.load(f)
+                self.tickets_sent = int(st.get("tickets_sent", 0))
+                self.shares_found = int(st.get("shares_found", 0))
+                self.pool_shares_sent = int(st.get("pool_shares_sent", 0))
+                self.btc_blocks_found = int(st.get("btc_blocks_found", 0))
+                self.best_difficulty = float(st.get("best_difficulty", 0.0))
+                self.last_ticket_prevhash = st.get("last_ticket_prevhash", "")
+        except Exception:
+            pass
+
+    def update_thermal_guard(self):
+        temp_c, pct, plugged = get_battery_telemetry()
+        self.bat_temp = temp_c
+        self.bat_pct = pct
+        self.bat_plugged = plugged
+        mode = self.thermal_mode
+        target = self.active_cores
+        state = "OK"
+
+        if mode == "FARM":
+            if temp_c >= 51.0 or (self.thermal_state == "PAUSE" and temp_c > 43.0):
+                target = 0
+                state = "PAUSE"
+            elif temp_c >= 48.0 or (self.thermal_state == "THROTTLE" and temp_c > 45.0):
+                target = 1
+                state = "THROTTLE"
+        else:
+            low_bat_pause = (not plugged) and (pct <= 10 or (self.thermal_state == "PAUSE" and pct < 15))
+            low_bat_throt = (not plugged) and (pct <= 20 or (self.thermal_state == "THROTTLE" and pct < 25))
+            hot_pause = temp_c >= 45.0 or (self.thermal_state == "PAUSE" and temp_c > 37.0)
+            hot_throt = temp_c >= 41.0 or (self.thermal_state == "THROTTLE" and temp_c > 38.0)
+            if hot_pause or low_bat_pause:
+                target = 0
+                state = "PAUSE"
+            elif hot_throt or low_bat_throt:
+                target = 1
+                state = "THROTTLE"
+
+        self.effective_cores = target
+        self.thermal_state = state
+
+    def set_thermal_mode(self, mode: str):
+        self.thermal_mode = "FARM" if str(mode).upper() == "FARM" else "ECO"
+        self.update_thermal_guard()
+        self.save_stats()
+
+    def switch_next_pool(self):
+        self.pool_idx = (self.pool_idx + 1) % len(POOLS)
+        self.subscribed = False
+        self.authorized = False
+        self.current_job = None
+        with self.sock_lock:
+            if self.pool_sock:
+                try:
+                    self.pool_sock.close()
+                except Exception:
+                    pass
+                self.pool_sock = None
+        nxt_host, nxt_port = POOLS[self.pool_idx]
+        self.log_text = f"Переключение на пул {nxt_host}:{nxt_port}..."
+        self.save_stats()
+
+
+    def save_stats(self):
+        try:
+            with self.p2p.lock:
+                peers_list = sorted(list(self.p2p.active_peers))
+                peers_cnt = len(peers_list)
+                lot_h = self.p2p.lot_height
+                pot_cnt = len(self.p2p.current_pot)
+                in_pot = self.wallet in self.p2p.current_pot
+                acc = self.p2p.accounts.get(self.wallet)
+                won_lot = round(int(acc.get("balance", "0")) / (10**18), 4) if acc else 0
+                luck = float(acc.get("luck_multiplier", 1.0)) if acc else 1.0
+                cd_until = int(acc.get("cooldown_until_btc", 0)) if acc else 0
+                btc_h = int(self.p2p.last_btc_height)
+                recent_tk = list(self.p2p.recent_tickets[:8])
+            uptime_sec = int(time.time() - self.start_ts) if (self.running and self.start_ts > 0) else 0
+            eng_tag = "ARMv8 Crypto" if self.c_miner else "Python"
+            with self.hash_lock:
+                data = {
+                    "running": self.running,
+                    "wallet": self.wallet,
+                    "active_pool": self.active_pool,
+                    "active_cores": self.active_cores,
+                    "effective_cores": self.effective_cores,
+                    "thermal_mode": self.thermal_mode,
+                    "thermal_state": self.thermal_state,
+                    "bat_temp": self.bat_temp,
+                    "bat_pct": self.bat_pct,
+                    "bat_plugged": self.bat_plugged,
+                    "khs": self.current_khs,
+                    "tickets_sent": self.tickets_sent,
+                    "shares_found": self.pool_shares_sent,
+                    "pool_shares_sent": self.pool_shares_sent,
+                    "pool_diff": self.pool_difficulty,
+                    "best_diff": self.best_difficulty,
+                    "best_difficulty": self.best_difficulty,
+                    "best_diff_fmt": format_diff(self.best_difficulty),
+                    "uptime_sec": uptime_sec,
+                    "btc_blocks_found": self.btc_blocks_found,
+                    "won_lot": won_lot,
+                    "luck": luck,
+                    "in_pot": in_pot,
+                    "pot_cnt": pot_cnt,
+                    "cd_left": max(0, cd_until - btc_h),
+                    "peers_cnt": peers_cnt,
+                    "active_peers": peers_list[:15],
+                    "recent_tickets": recent_tk,
+                    "lot_height": lot_h,
+                    "log_text": self.log_text,
+                    "prog": self.prog,
+                    "ticket_ready": self.ticket_ready,
+                    "last_ticket_prevhash": self.last_ticket_prevhash,
+                    "engine": eng_tag,
+                    "ts": time.time(),
+                }
+            tmp = self.stats_file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+            os.replace(tmp, self.stats_file)
+        except Exception:
+            pass
+
+    def start_mining(self, wallet, cores=4, thermal_mode="ECO"):
+        if self.running:
+            return
+        self.wallet = wallet.strip()
+        self.worker_name = self.wallet if "." in self.wallet else f"{self.wallet}.android"
+        self.active_cores = cores
+        self.thermal_mode = "FARM" if str(thermal_mode).upper() == "FARM" else "ECO"
+        self.update_thermal_guard()
+        self.start_ts = time.time()
+        self.running = True
+        self.subscribed = False
+        self.authorized = False
+        self.current_job = None
+        self.active_pool = "ПОИСК ШЛЮЗА..."
+        self.log_text = f"Питание подано ({cores} яд. | {self.thermal_mode})..."
+        self.save_stats()
+        threading.Thread(target=self.pool_reader_loop, daemon=True).start()
+        for tid in range(self.active_cores):
+            threading.Thread(target=self.hash_worker_loop, args=(tid,), daemon=True).start()
+
+    def stop_mining(self):
+        self.running = False
+        self.subscribed = False
+        self.authorized = False
+        self.current_job = None
+        self.current_khs = 0.0
+        self.prog = 0.0
+        self.ticket_ready = False
+        self.thermal_state = "OK"
+        self.active_pool = "ОСТАНОВЛЕН"
+        self.log_text = "Питание отключено. Чип остановлен."
+        with self.sock_lock:
+            if self.pool_sock:
+                try:
+                    self.pool_sock.close()
+                except Exception:
+                    pass
+                self.pool_sock = None
+        self.save_stats()
+
+    def connect_pool(self):
+        total = len(POOLS)
+        for step in range(total):
+            if not self.running:
+                return None, ""
+            idx = (self.pool_idx + step) % total
+            host, port = POOLS[idx]
+            try:
+                self.active_pool = f"ПРОБА: {host}:{port}"
+                self.save_stats()
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                s.settimeout(7)
+                s.connect((host, port))
+                s.settimeout(0.25)
+                self.pool_idx = idx
                 return s, f"{host}:{port}"
             except Exception:
                 continue
