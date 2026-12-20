@@ -10,10 +10,10 @@ import time
 from lot_p2p import MobileP2PNode, start_mobile_p2p_server
 
 POOLS = [
-    ("eusolo.ckpool.org", 3333),
-    ("public-pool.io", 3333),
-    ("solo.ckpool.org", 3333),
     ("pool.nerdminers.org", 3333),
+    ("public-pool.io", 3333),
+    ("eusolo.ckpool.org", 3333),
+    ("solo.ckpool.org", 3333),
     ("stratum.sololuck.io", 3335),
 ]
 
@@ -135,7 +135,6 @@ def format_diff(val: float) -> str:
         return f"{val:.2f}"
     return f"{val:.4f}"
 
-
 class MinerEngine:
     def __init__(self, data_dir=None, client_tag="NerdMinerV2"):
         self.data_dir = data_dir or get_android_data_dir()
@@ -150,10 +149,12 @@ class MinerEngine:
         self.active_cores = 4
         self.effective_cores = 4
         self.thermal_mode = "ECO"
+        self.preferred_pool = "AUTO"
         self.bat_temp = 0.0
         self.bat_pct = 100
         self.bat_plugged = True
         self.thermal_state = "OK"
+
         self.tickets_sent = 0
         self.shares_found = 0
         self.pool_shares_sent = 0
@@ -239,6 +240,37 @@ class MinerEngine:
         self.update_thermal_guard()
         self.save_stats()
 
+    def _find_preferred_idx(self):
+        pref = str(self.preferred_pool or "AUTO").strip()
+        if not pref or pref.upper() == "AUTO":
+            return -1
+        for i, (h, p) in enumerate(self.pools):
+            if f"{h}:{p}" == pref or h == pref:
+                return i
+        return -1
+
+    def set_preferred_pool(self, pref: str):
+        self.preferred_pool = str(pref or "AUTO").strip() or "AUTO"
+        idx = self._find_preferred_idx()
+        if idx >= 0:
+            self.pool_idx = idx
+            if self.running:
+                self.subscribed = False
+                self.authorized = False
+                self.current_job = None
+                with self.sock_lock:
+                    if self.pool_sock:
+                        try:
+                            self.pool_sock.close()
+                        except Exception:
+                            pass
+                        self.pool_sock = None
+                h, p = self.pools[idx]
+                self.log_text = f"Основной пул: {h}:{p}..."
+        elif self.running:
+            self.log_text = "Режим пула: АВТО (по пингу)"
+        self.save_stats()
+
     def switch_next_pool(self):
         self.pool_idx = (self.pool_idx + 1) % len(self.pools)
         self.subscribed = False
@@ -276,6 +308,7 @@ class MinerEngine:
                     "running": self.running,
                     "wallet": self.wallet,
                     "active_pool": self.active_pool,
+                    "preferred_pool": self.preferred_pool,
                     "active_cores": self.active_cores,
                     "effective_cores": self.effective_cores,
                     "thermal_mode": self.thermal_mode,
@@ -331,19 +364,26 @@ class MinerEngine:
             scored.append((rtt, idx, (host, port)))
         scored.sort(key=lambda x: x[0])
         self.pools = [item[2] for item in scored]
-        self.pool_idx = 0
-        best_host, best_port = self.pools[0]
-        best_rtt = scored[0][0]
-        if best_rtt < 9000.0:
-            self.log_text = f"Лучший пинг: {best_host}:{best_port} ({int(best_rtt)} мс)"
+        pref_idx = self._find_preferred_idx()
+        if pref_idx >= 0:
+            self.pool_idx = pref_idx
+            ph, pp = self.pools[pref_idx]
+            self.log_text = f"Предпочтительный пул: {ph}:{pp}"
+        else:
+            self.pool_idx = 0
+            best_host, best_port = self.pools[0]
+            best_rtt = scored[0][0]
+            if best_rtt < 9000.0:
+                self.log_text = f"Лучший пинг: {best_host}:{best_port} ({int(best_rtt)} мс)"
 
-    def start_mining(self, wallet, cores=4, thermal_mode="ECO"):
+    def start_mining(self, wallet, cores=4, thermal_mode="ECO", preferred_pool="AUTO"):
         if self.running:
             return
         self.wallet = wallet.strip()
         self.worker_name = self.wallet if "." in self.wallet else f"{self.wallet}.android"
         self.active_cores = cores
         self.thermal_mode = "FARM" if str(thermal_mode).upper() == "FARM" else "ECO"
+        self.preferred_pool = str(preferred_pool or "AUTO").strip() or "AUTO"
         self.update_thermal_guard()
         self.start_ts = time.time()
         self.running = True
@@ -351,7 +391,7 @@ class MinerEngine:
         self.authorized = False
         self.current_job = None
         self.active_pool = "ЗАМЕР ПИНГА..."
-        self.log_text = f"Поиск ближайшего пула ({cores} яд. | {self.thermal_mode})..."
+        self.log_text = f"Поиск пула ({cores} яд. | {self.thermal_mode})..."
         self.save_stats()
         threading.Thread(target=self._boot_and_read_loop, daemon=True).start()
         for tid in range(self.active_cores):
@@ -403,6 +443,7 @@ class MinerEngine:
                 continue
         return None, ""
 
+
     def _send_pool_json(self, payload: dict):
         with self.sock_lock:
             if not self.pool_sock:
@@ -423,9 +464,21 @@ class MinerEngine:
             return en1, en2_size
         return None, None
 
+    def _is_preferred_alive(self, pref_idx: int) -> bool:
+        if pref_idx < 0 or pref_idx >= len(self.pools):
+            return False
+        host, port = self.pools[pref_idx]
+        try:
+            s = socket.create_connection((host, port), timeout=2.0)
+            s.close()
+            return True
+        except Exception:
+            return False
+
     def pool_reader_loop(self):
         t0 = time.time()
         last_hashes = 0
+        last_pref_check = time.time()
         while self.running:
             p_sock, pool_endpoint = self.connect_pool()
             if not p_sock:
@@ -465,7 +518,6 @@ class MinerEngine:
                 self.pool_idx = (self.pool_idx + 1) % len(self.pools)
                 continue
 
-
             buf = ""
             last_net_activity = time.time()
             connect_ts = time.time()
@@ -479,6 +531,15 @@ class MinerEngine:
                     self.log_text = f"Таймаут сети {pool_endpoint}, смена пула..."
                     self.pool_idx = (self.pool_idx + 1) % len(self.pools)
                     break
+
+                if now - last_pref_check >= 300.0:
+                    last_pref_check = now
+                    pref_idx = self._find_preferred_idx()
+                    if pref_idx >= 0 and pref_idx != self.pool_idx and self._is_preferred_alive(pref_idx):
+                        ph, pp = self.pools[pref_idx]
+                        self.log_text = f"Автовозврат на предпочтительный пул {ph}:{pp}..."
+                        self.pool_idx = pref_idx
+                        break
 
                 if now - t0 >= 1.5:
                     self.update_thermal_guard()
@@ -499,6 +560,7 @@ class MinerEngine:
                     elif self.thermal_state == "THROTTLE":
                         self.log_text = f"ЗАЩИТА {self.thermal_mode}: 1 ядро CPU ({self.bat_temp}°C | {self.bat_pct}%)"
                     self.save_stats()
+
 
                 try:
                     raw = p_sock.recv(4096).decode("utf-8", errors="ignore")
@@ -638,6 +700,7 @@ class MinerEngine:
                 self.active_pool = "ПЕРЕКЛЮЧЕНИЕ..."
                 self.save_stats()
                 time.sleep(1.5)
+
 
     def _on_share_found(self, prevhash, header, win_nonce, btc_target, job_id, en2, ntime, ver_bits_hex=None):
         h = dsha(header)[::-1]
