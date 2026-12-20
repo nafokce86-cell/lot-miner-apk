@@ -121,8 +121,8 @@ def diff_to_target(diff: float) -> int:
 
 def target_to_hi64_thresh(target_int: int) -> int:
     hi64 = target_int >> 192
-    if hi64 > 0xFFFFFFFFFFFFFFFF:
-        return 0xFFFFFFFFFFFFFFFF
+    if hi64 > 0x0000004FFFFFFFFF:
+        return 0x0000004FFFFFFFFF
     return max(1, int(hi64))
 
 def format_diff(val: float) -> str:
@@ -316,6 +316,7 @@ class MinerEngine:
         except Exception:
             pass
 
+
     def _rank_pools_by_latency(self):
         scored = []
         for idx, (host, port) in enumerate(POOLS):
@@ -464,6 +465,7 @@ class MinerEngine:
                 self.pool_idx = (self.pool_idx + 1) % len(self.pools)
                 continue
 
+
             buf = ""
             last_net_activity = time.time()
             connect_ts = time.time()
@@ -573,7 +575,6 @@ class MinerEngine:
                                 self.save_stats()
                         continue
 
-
                     if msg_id == 9:
                         res = msg.get("result")
                         if isinstance(res, dict) and res.get("version-rolling") is True:
@@ -589,7 +590,7 @@ class MinerEngine:
                             self.en1 = en1
                             self.en2_size = en2_sz
                             self.subscribed = True
-                            self._send_pool_json({"id": 2, "method": "mining.suggest_difficulty", "params": [0.001]})
+                            self._send_pool_json({"id": 2, "method": "mining.suggest_difficulty", "params": [0.05]})
                             self._send_pool_json({"id": 3, "method": "mining.authorize", "params": [self.worker_name, "x"]})
                         else:
                             err = msg.get("error")
@@ -759,7 +760,7 @@ class MinerEngine:
 
             if self.c_miner:
                 remain = end_nonce - nonce
-                batch = min(1_500_000, remain)
+                batch = min(3_000_000, remain)
                 if batch <= 0:
                     nonce = end_nonce
                     continue
