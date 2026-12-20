@@ -27,6 +27,15 @@ from miner_core import MinerEngine, get_android_data_dir
 Window.clearcolor = (0.042, 0.048, 0.060, 1)
 Window.softinput_mode = "below_target"
 
+POOL_CHOICES = [
+    ("AUTO", "АВТО"),
+    ("pool.nerdminers.org:3333", "NERD"),
+    ("public-pool.io:3333", "PUB"),
+    ("eusolo.ckpool.org:3333", "EUCK"),
+    ("solo.ckpool.org:3333", "USCK"),
+    ("stratum.sololuck.io:3335", "LUCK"),
+]
+
 def _btc_sdf(nx, ny):
     d = 9.0
     for tx in (-0.065, 0.095):
@@ -166,7 +175,6 @@ def set_android_background_mode(enable: bool, ask_battery: bool = False):
     except Exception:
         pass
 
-
 class CryptoChipWidget(Widget):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -235,6 +243,7 @@ class CryptoChipWidget(Widget):
             return x0 + (x1 - x0) * k, y0 + (y1 - y0) * k
         k = (dist - d1) / max(1.0, d2)
         return x1 + (x2 - x1) * k, y1 + (y2 - y1) * k
+
 
     def _step(self, dt):
         if self.paused:
@@ -311,6 +320,7 @@ class CryptoChipWidget(Widget):
                 Color(1.0, 0.86, 0.40, 0.98)
                 Ellipse(pos=(px - dp(3.6), py - dp(3.6)), size=(dp(7.2), dp(7.2)))
             self.pwr_pulses = alive_pwr
+
             alive = []
             for p in self.pulses:
                 p["prog"] += p["speed"] * dt
@@ -477,6 +487,7 @@ class LOTMinerApp(App):
         self.core_choices = [1, 4, 8]
         self.active_cores = 4
         self.thermal_mode = "ECO"
+        self.preferred_pool = "AUTO"
         shared_dir = get_android_data_dir()
         os.makedirs(shared_dir, exist_ok=True)
         self.cfg_file = os.path.join(shared_dir, "lot_cfg.json")
@@ -489,6 +500,9 @@ class LOTMinerApp(App):
         if self.active_cores not in self.core_choices:
             self.active_cores = 4
         self.thermal_mode = "FARM" if str(saved_cfg.get("thermal_mode", "ECO")).upper() == "FARM" else "ECO"
+        saved_pref = str(saved_cfg.get("preferred_pool", "AUTO")).strip()
+        if any(p[0] == saved_pref for p in POOL_CHOICES):
+            self.preferred_pool = saved_pref
         root = FloatLayout()
         self.chip_widget = CryptoChipWidget()
         self.chip_widget.active_cores = self.active_cores
@@ -526,29 +540,34 @@ class LOTMinerApp(App):
             led=(0.45, 0.50, 0.58, 0.8), radius=10, padding=[dp(8), dp(5)], spacing=dp(4), size_hint_y=None, height=dp(70)
         )
         cap_row = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(22), spacing=dp(3))
-        self.term_lbl = Label(text="BLT // TERMINAL", font_size="8.5sp", bold=True, color=(0.64, 0.70, 0.78, 1), halign="left", valign="middle")
+        self.term_lbl = Label(text="BLT // TERM", font_size="8.5sp", bold=True, color=(0.64, 0.70, 0.78, 1), halign="left", valign="middle")
         self.term_lbl.bind(size=self.term_lbl.setter("text_size"))
 
         mode_col = (0.98, 0.45, 0.22, 1) if self.thermal_mode == "FARM" else (0.35, 0.92, 0.62, 1)
         mode_bg = (0.24, 0.11, 0.06, 0.96) if self.thermal_mode == "FARM" else (0.07, 0.20, 0.14, 0.96)
-        self.mode_btn = Button(text=self.thermal_mode, font_size="9sp", bold=True, color=mode_col, background_normal="", background_color=mode_bg, size_hint_x=None, width=dp(40))
+        self.mode_btn = Button(text=self.thermal_mode, font_size="8.5sp", bold=True, color=mode_col, background_normal="", background_color=mode_bg, size_hint_x=None, width=dp(36))
         self.mode_btn.bind(on_press=self.toggle_thermal_mode)
 
-        self.core_btn = Button(text=f"CORE:{self.active_cores}", font_size="9sp", bold=True, color=(0.99, 0.74, 0.24, 1), background_normal="", background_color=(0.16, 0.13, 0.08, 0.96), size_hint_x=None, width=dp(48))
+        self.core_btn = Button(text=f"C:{self.active_cores}", font_size="8.5sp", bold=True, color=(0.99, 0.74, 0.24, 1), background_normal="", background_color=(0.16, 0.13, 0.08, 0.96), size_hint_x=None, width=dp(34))
         self.core_btn.bind(on_press=self.cycle_cores)
 
-        self.pool_btn = Button(text="ПУЛ->", font_size="9sp", bold=True, color=(0.45, 0.92, 0.98, 1), background_normal="", background_color=(0.08, 0.18, 0.24, 0.96), size_hint_x=None, width=dp(44))
+        pref_short = next((lbl for val, lbl in POOL_CHOICES if val == self.preferred_pool), "АВТО")
+        self.pref_btn = Button(text=f"★{pref_short}", font_size="8.5sp", bold=True, color=(1.0, 0.82, 0.30, 1), background_normal="", background_color=(0.20, 0.15, 0.06, 0.96), size_hint_x=None, width=dp(46))
+        self.pref_btn.bind(on_press=self.cycle_preferred_pool)
+
+        self.pool_btn = Button(text="ПУЛ->", font_size="8.5sp", bold=True, color=(0.45, 0.92, 0.98, 1), background_normal="", background_color=(0.08, 0.18, 0.24, 0.96), size_hint_x=None, width=dp(40))
         self.pool_btn.bind(on_press=self.switch_pool_btn)
 
-        self.node_btn = Button(text="P2P:1", font_size="9sp", bold=True, color=(0.35, 0.85, 0.98, 1), background_normal="", background_color=(0.07, 0.16, 0.22, 0.96), size_hint_x=None, width=dp(44))
+        self.node_btn = Button(text="P2P:1", font_size="8.5sp", bold=True, color=(0.35, 0.85, 0.98, 1), background_normal="", background_color=(0.07, 0.16, 0.22, 0.96), size_hint_x=None, width=dp(40))
         self.node_btn.bind(on_press=self.open_p2p_popup)
 
-        self.exit_btn = Button(text="ВЫКЛ", font_size="9sp", bold=True, color=(1.0, 0.55, 0.50, 1), background_normal="", background_color=(0.24, 0.09, 0.09, 0.96), size_hint_x=None, width=dp(40))
+        self.exit_btn = Button(text="ВЫКЛ", font_size="8.5sp", bold=True, color=(1.0, 0.55, 0.50, 1), background_normal="", background_color=(0.24, 0.09, 0.09, 0.96), size_hint_x=None, width=dp(36))
         self.exit_btn.bind(on_press=self.full_exit)
 
         cap_row.add_widget(self.term_lbl)
         cap_row.add_widget(self.mode_btn)
         cap_row.add_widget(self.core_btn)
+        cap_row.add_widget(self.pref_btn)
         cap_row.add_widget(self.pool_btn)
         cap_row.add_widget(self.node_btn)
         cap_row.add_widget(self.exit_btn)
@@ -584,6 +603,7 @@ class LOTMinerApp(App):
         self.poll_service_stats(0)
         return root
 
+
     def _set_running_visuals(self, active: bool):
         self.running = active
         self.chip_widget.active = active
@@ -591,16 +611,15 @@ class LOTMinerApp(App):
         self.core_btn.disabled = active
         self.pilot_btn.set_active(active)
         if active:
-            self.term_lbl.text = "BLT // LOCKED"
+            self.term_lbl.text = "BLT // LOCK"
             self.term_lbl.color = (1.0, 0.74, 0.26, 1)
             self.wallet_slot.set_style((0.12, 0.085, 0.045, 0.96), (0.96, 0.58, 0.14, 0.95), (1.0, 0.65, 0.16, 1.0))
             self.mod_speed.set_style((0.12, 0.085, 0.045, 0.96), (0.96, 0.58, 0.14, 0.90), (1.0, 0.65, 0.16, 1.0))
         else:
-            self.term_lbl.text = "BLT // TERMINAL"
+            self.term_lbl.text = "BLT // TERM"
             self.term_lbl.color = (0.64, 0.70, 0.78, 1)
             self.wallet_slot.set_style((0.060, 0.070, 0.088, 0.96), (0.32, 0.36, 0.44, 0.90), (0.45, 0.50, 0.58, 0.8))
             self.mod_speed.set_style((0.065, 0.075, 0.095, 0.96), (0.26, 0.30, 0.38, 0.90), (0.45, 0.50, 0.58, 0.8))
-
 
     def send_service_cmd(self, payload: dict):
         try:
@@ -628,6 +647,7 @@ class LOTMinerApp(App):
                     "wallet": wallet,
                     "cores": self.active_cores,
                     "thermal_mode": self.thermal_mode,
+                    "preferred_pool": self.preferred_pool,
                     "auto_run": auto_run
                 }, f)
         except Exception:
@@ -656,10 +676,22 @@ class LOTMinerApp(App):
     def cycle_cores(self, _instance):
         idx = (self.core_choices.index(self.active_cores) + 1) % len(self.core_choices)
         self.active_cores = self.core_choices[idx]
-        self.core_btn.text = f"CORE:{self.active_cores}"
+        self.core_btn.text = f"C:{self.active_cores}"
         self.chip_widget.active_cores = self.active_cores
         self.save_cfg(self.addr_input.text.strip(), self.running)
         self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] Конфигурация ядер: {self.active_cores}"
+
+    def cycle_preferred_pool(self, _instance):
+        vals = [p[0] for p in POOL_CHOICES]
+        idx = (vals.index(self.preferred_pool) + 1) % len(vals) if self.preferred_pool in vals else 0
+        self.preferred_pool, short_lbl = POOL_CHOICES[idx]
+        self.pref_btn.text = f"★{short_lbl}"
+        self.save_cfg(self.addr_input.text.strip(), self.running)
+        self.send_service_cmd({"action": "set_pool", "preferred_pool": self.preferred_pool})
+        if self.fb_engine:
+            self.fb_engine.set_preferred_pool(self.preferred_pool)
+        desc = "АВТО (лучший пинг)" if self.preferred_pool == "AUTO" else self.preferred_pool
+        self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] Основной пул: {desc}"
 
     def switch_pool_btn(self, _instance):
         if not self.running:
@@ -668,7 +700,7 @@ class LOTMinerApp(App):
         self.send_service_cmd({"action": "next_pool"})
         if self.fb_engine:
             self.fb_engine.switch_next_pool()
-        self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] Переключение на следующий пул..."
+        self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] Временный переход на резервный пул..."
 
     def open_p2p_popup(self, _instance):
         st = self.last_srv_stats or {}
@@ -703,9 +735,10 @@ class LOTMinerApp(App):
             tickets_txt = "• Розыгрышей пока не зафиксировано"
         summary = (
             f"Мой узел BLT: {my_addr} | Блок: #{lot_h}\n"
-            f"Пул: {active_pool} | Best Diff: {best_diff}\n"
-            f"Статус: {pot_status} | В кубышке: {pot_cnt} уч.\n"
-            f"Удача: x{luck:.2f} | АКБ: {bat_temp}°C ({bat_pct}%) | {self.thermal_mode}\n\n"
+            f"Пул: {active_pool} (Осн: {self.preferred_pool})\n"
+            f"Best Diff: {best_diff} | В кубышке: {pot_cnt} уч.\n"
+            f"Статус: {pot_status} | Удача: x{luck:.2f}\n"
+            f"АКБ: {bat_temp}°C ({bat_pct}%) | Режим: {self.thermal_mode}\n\n"
             f"АКТИВНЫЕ УЗЛЫ ({peers_cnt + 1}):\n{peers_txt}\n\n"
             f"ПОСЛЕДНИЕ ВЫИГРЫШИ BLT:\n{tickets_txt}"
         )
@@ -776,7 +809,8 @@ class LOTMinerApp(App):
                 "action": "start",
                 "wallet": addr,
                 "cores": self.active_cores,
-                "thermal_mode": self.thermal_mode
+                "thermal_mode": self.thermal_mode,
+                "preferred_pool": self.preferred_pool
             })
             self._set_running_visuals(True)
             self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] Питание подано ({self.active_cores} яд. | {self.thermal_mode})..."
@@ -806,7 +840,7 @@ class LOTMinerApp(App):
             pass
         if self.fb_engine is None:
             self.fb_engine = MinerEngine(data_dir=get_android_data_dir(), client_tag="NerdMinerV2")
-        self.fb_engine.start_mining(wallet, self.active_cores, thermal_mode=self.thermal_mode)
+        self.fb_engine.start_mining(wallet, self.active_cores, thermal_mode=self.thermal_mode, preferred_pool=self.preferred_pool)
 
     def full_exit(self, _instance):
         self.save_cfg(self.addr_input.text.strip(), False)
