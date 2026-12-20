@@ -64,6 +64,7 @@ def main():
                     cfg["wallet"],
                     int(cfg.get("cores", 4)),
                     thermal_mode=cfg.get("thermal_mode", "ECO"),
+                    preferred_pool=cfg.get("preferred_pool", "AUTO"),
                 )
     except Exception:
         pass
@@ -84,11 +85,14 @@ def main():
                             cmd.get("wallet", ""),
                             int(cmd.get("cores", 4)),
                             thermal_mode=cmd.get("thermal_mode", "ECO"),
+                            preferred_pool=cmd.get("preferred_pool", "AUTO"),
                         )
                     elif act == "stop":
                         engine.stop_mining()
                     elif act == "next_pool":
                         engine.switch_next_pool()
+                    elif act == "set_pool":
+                        engine.set_preferred_pool(cmd.get("preferred_pool", "AUTO"))
                     elif act == "set_mode":
                         engine.set_thermal_mode(cmd.get("thermal_mode", "ECO"))
                     elif act == "add_peer":
