@@ -11,15 +11,15 @@ from lot_p2p import MobileP2PNode, start_mobile_p2p_server
 
 POOLS = [
     ("public-pool.io", 3333),
-    ("pool.nerdminers.org", 3333),
-    ("stratum.sololuck.io", 3335),
     ("solo.ckpool.org", 3333),
     ("eusolo.ckpool.org", 3333),
-    ("public-pool.io", 21496),
+    ("pool.nerdminers.org", 3333),
+    ("stratum.sololuck.io", 3335),
 ]
 
 DIFF1_TARGET = 0x00000000FFFF0000000000000000000000000000000000000000000000000000
 dsha = lambda b: hashlib.sha256(hashlib.sha256(b).digest()).digest()
+
 
 def get_android_data_dir() -> str:
     try:
@@ -42,6 +42,7 @@ def get_android_data_dir() -> str:
     base = os.path.abspath(".")
     os.makedirs(base, exist_ok=True)
     return base
+
 
 def get_battery_telemetry():
     try:
@@ -76,6 +77,7 @@ def get_battery_telemetry():
     except Exception:
         return 0.0, 100, True
 
+
 def _get_native_lib_dir():
     try:
         from jnius import autoclass
@@ -92,6 +94,7 @@ def _get_native_lib_dir():
         pass
     return None
 
+
 def load_c_miner():
     try:
         lib_dir = _get_native_lib_dir()
@@ -107,24 +110,29 @@ def load_c_miner():
     except Exception:
         return None
 
+
 def swap32_hex(h: str) -> bytes:
     b = bytes.fromhex(h)
     return b"".join(b[i:i + 4][::-1] for i in range(0, len(b), 4))
 
+
 def nbits_to_target(nbits_hex: str) -> int:
     b = bytes.fromhex(nbits_hex)
     return int.from_bytes(b[1:], "big") * (1 << (8 * (b[0] - 3)))
+
 
 def diff_to_target(diff: float) -> int:
     if diff <= 0:
         return DIFF1_TARGET
     return int(DIFF1_TARGET / diff)
 
+
 def target_to_hi64_thresh(target_int: int) -> int:
     hi64 = target_int >> 192
     if hi64 > 0xFFFFFFFFFFFFFFFF:
         return 0xFFFFFFFFFFFFFFFF
     return max(1, int(hi64))
+
 
 def format_diff(val: float) -> str:
     if val <= 0:
@@ -140,7 +148,7 @@ class MinerEngine:
     def __init__(self, data_dir=None, client_tag="NerdMinerV2"):
         self.data_dir = data_dir or get_android_data_dir()
         os.makedirs(self.data_dir, exist_ok=True)
-        self.client_tag = "NerdMinerV2"
+        self.client_tag = client_tag or "NerdMinerV2"
         self.cfg_file = os.path.join(self.data_dir, "lot_cfg.json")
         self.stats_file = os.path.join(self.data_dir, "lot_miner_stats.json")
         self.cmd_file = os.path.join(self.data_dir, "lot_miner_cmd.json")
@@ -175,6 +183,11 @@ class MinerEngine:
         self.pool_target = diff_to_target(1.0)
         self.en1 = ""
         self.en2_size = 4
+        self.en2_counter = random.randint(1, 0xFFFF)
+        self.subscribed = False
+        self.authorized = False
+        self.submit_seq = 100
+        self.pending_submits = {}
         self.pool_sock = None
         self.last_ticket_prevhash = ""
         self.c_miner = load_c_miner()
@@ -234,6 +247,9 @@ class MinerEngine:
 
     def switch_next_pool(self):
         self.pool_idx = (self.pool_idx + 1) % len(POOLS)
+        self.subscribed = False
+        self.authorized = False
+        self.current_job = None
         with self.sock_lock:
             if self.pool_sock:
                 try:
@@ -316,6 +332,9 @@ class MinerEngine:
         self.update_thermal_guard()
         self.start_ts = time.time()
         self.running = True
+        self.subscribed = False
+        self.authorized = False
+        self.current_job = None
         self.active_pool = "ПОИСК ШЛЮЗА..."
         self.log_text = f"Питание подано ({cores} яд. | {self.thermal_mode})..."
         self.save_stats()
@@ -325,6 +344,9 @@ class MinerEngine:
 
     def stop_mining(self):
         self.running = False
+        self.subscribed = False
+        self.authorized = False
+        self.current_job = None
         self.current_khs = 0.0
         self.prog = 0.0
         self.ticket_ready = False
@@ -351,10 +373,14 @@ class MinerEngine:
                 self.active_pool = f"ПРОБА: {host}:{port}"
                 self.save_stats()
                 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                s.settimeout(6)
+                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                s.settimeout(7)
                 s.connect((host, port))
                 s.settimeout(0.25)
                 self.pool_idx = idx
+                return s, f"{host}:{port}"
+
                 return s, f"{host}:{port}"
             except Exception:
                 continue
@@ -365,11 +391,20 @@ class MinerEngine:
             if not self.pool_sock:
                 return False
             try:
-                raw = (json.dumps(payload) + "\n").encode("utf-8")
+                raw = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
                 self.pool_sock.sendall(raw)
                 return True
             except Exception:
                 return False
+
+    def _extract_subscribe_result(self, res):
+        if not isinstance(res, list) or len(res) < 3:
+            return None, None
+        en1 = res[1]
+        en2_size = res[2]
+        if isinstance(en1, str) and isinstance(en2_size, int) and en2_size > 0:
+            return en1, en2_size
+        return None, None
 
     def pool_reader_loop(self):
         t0 = time.time()
@@ -389,26 +424,35 @@ class MinerEngine:
 
             with self.sock_lock:
                 self.pool_sock = p_sock
+                self.pending_submits.clear()
+            self.subscribed = False
+            self.authorized = False
+            self.current_job = None
+            self.en1 = ""
+            self.en2_size = 4
             self.active_pool = pool_endpoint
             self.pool_difficulty = 1.0
             self.pool_target = diff_to_target(1.0)
             eng = "ARMv8 Crypto" if self.c_miner else "Python"
-            self.log_text = f"Подключен: {pool_endpoint} | {eng}"
+            self.log_text = f"Подключен: {pool_endpoint} | Stratum handshake..."
             self.prog = 0.05
             self.save_stats()
 
             if not self._send_pool_json({"id": 1, "method": "mining.subscribe", "params": [self.client_tag]}):
-                continue
-            self._send_pool_json({"id": 3, "method": "mining.suggest_difficulty", "params": [0.001]})
-            if not self._send_pool_json({"id": 2, "method": "mining.authorize", "params": [self.worker_name, "x"]}):
+                self.pool_idx = (self.pool_idx + 1) % len(POOLS)
                 continue
 
             buf = ""
             last_net_activity = time.time()
+            connect_ts = time.time()
             while self.running:
                 now = time.time()
+                if not self.authorized and (now - connect_ts) > 15.0:
+                    self.log_text = f"Таймаут авторизации {pool_endpoint}, смена пула..."
+                    self.pool_idx = (self.pool_idx + 1) % len(POOLS)
+                    break
                 if now - last_net_activity > 120.0:
-                    self.log_text = f"Таймаут {pool_endpoint}, смена пула..."
+                    self.log_text = f"Таймаут сети {pool_endpoint}, смена пула..."
                     self.pool_idx = (self.pool_idx + 1) % len(POOLS)
                     break
 
@@ -452,10 +496,27 @@ class MinerEngine:
                     except Exception:
                         continue
 
+                    msg_id = msg.get("id")
                     method = msg.get("method")
-                    if msg.get("id") == 1 and msg.get("result"):
-                        self.en1 = msg["result"][1]
-                        self.en2_size = int(msg["result"][2])
+
+                    if method == "mining.ping":
+                        if msg_id is not None:
+                            self._send_pool_json({"id": msg_id, "result": True, "error": None})
+                        continue
+                    elif method == "client.get_version":
+                        if msg_id is not None:
+                            self._send_pool_json({"id": msg_id, "result": self.client_tag, "error": None})
+                        continue
+                    elif method == "client.reconnect":
+                        self.log_text = f"[{pool_endpoint}] Переподключение по запросу пула..."
+                        break
+                    elif method == "mining.set_extranonce":
+                        params = msg.get("params", [])
+                        if len(params) >= 2 and isinstance(params[0], str):
+                            self.en1 = params[0]
+                            self.en2_size = max(1, int(params[1]))
+                            self.job_version += 1
+                        continue
                     elif method == "mining.set_difficulty":
                         params = msg.get("params", [])
                         if params:
@@ -465,14 +526,49 @@ class MinerEngine:
                                 self.pool_target = diff_to_target(new_diff)
                                 if self.thermal_state == "OK":
                                     self.log_text = f"{pool_endpoint} | сложность: {format_diff(new_diff)}"
+                        continue
                     elif method == "mining.notify":
-                        self.current_job = msg["params"]
-                        self.job_version += 1
-                        if self.current_job[1] != self.last_ticket_prevhash and self.thermal_state == "OK":
-                            self.log_text = f"[{pool_endpoint}] Новый блок BTC! Поиск..."
-                            self.prog = 0.08
+                        params = msg.get("params", [])
+                        if isinstance(params, list) and len(params) >= 9:
+                            clean_jobs = bool(params[8])
+                            self.current_job = params
+                            self.job_version += 1
+                            if clean_jobs:
+                                with self.sock_lock:
+                                    self.pending_submits.clear()
+                            if self.current_job[1] != self.last_ticket_prevhash and self.thermal_state == "OK":
+                                self.log_text = f"[{pool_endpoint}] Задание BTC получено ({eng})"
+                                self.prog = 0.08
+                                self.save_stats()
+                        continue
+
+                    if msg_id == 1:
+                        en1, en2_sz = self._extract_subscribe_result(msg.get("result"))
+                        if en1 is not None:
+                            self.en1 = en1
+                            self.en2_size = en2_sz
+                            self.subscribed = True
+                            self._send_pool_json({"id": 2, "method": "mining.suggest_difficulty", "params": [0.001]})
+                            self._send_pool_json({"id": 3, "method": "mining.authorize", "params": [self.worker_name, "x"]})
+                        else:
+                            err = msg.get("error")
+                            self.log_text = f"[{pool_endpoint}] Ошибка subscribe: {err}"
+                            self.pool_idx = (self.pool_idx + 1) % len(POOLS)
+                            break
+                    elif msg_id == 3:
+                        if msg.get("result") is True:
+                            self.authorized = True
+                            if self.thermal_state == "OK":
+                                self.log_text = f"[{pool_endpoint}] Авторизован | {eng}"
                             self.save_stats()
-                    elif msg.get("id") == 4:
+                        else:
+                            err = msg.get("error")
+                            self.log_text = f"[{pool_endpoint}] Отказ авторизации: {err}"
+                            self.pool_idx = (self.pool_idx + 1) % len(POOLS)
+                            break
+                    elif isinstance(msg_id, int) and msg_id >= 100:
+                        with self.sock_lock:
+                            sub_info = self.pending_submits.pop(msg_id, None)
                         if msg.get("result") is True:
                             with self.hash_lock:
                                 self.pool_shares_sent += 1
@@ -483,8 +579,11 @@ class MinerEngine:
                         else:
                             err = msg.get("error")
                             if self.thermal_state == "OK":
-                                self.log_text = f"[{pool_endpoint}] Отказ пула: {err}"
+                                self.log_text = f"[{pool_endpoint}] Шара отклонена: {err}"
 
+            self.subscribed = False
+            self.authorized = False
+            self.current_job = None
             with self.sock_lock:
                 if self.pool_sock:
                     try:
@@ -520,14 +619,20 @@ class MinerEngine:
                 self.last_ticket_prevhash = prevhash
                 send_ticket = True
 
-        if is_pool_share or is_btc_block:
-            n_hex = f"{win_nonce:08x}"
-            self._send_pool_json({
-                "id": 4,
-                "method": "mining.submit",
-                "params": [self.worker_name, job_id, en2, ntime, n_hex]
-            })
-            self.save_stats()
+        if (is_pool_share or is_btc_block) and self.authorized:
+            cur_job = self.current_job
+            if cur_job and cur_job[0] == job_id:
+                n_hex = f"{win_nonce:08x}"
+                with self.sock_lock:
+                    self.submit_seq += 1
+                    sub_id = self.submit_seq
+                    self.pending_submits[sub_id] = (job_id, share_diff)
+                self._send_pool_json({
+                    "id": sub_id,
+                    "method": "mining.submit",
+                    "params": [self.worker_name, job_id, en2, ntime, n_hex]
+                })
+                self.save_stats()
 
         if send_ticket:
             ok, ans = self.p2p.submit_share(self.wallet, header.hex(), broadcast=True)
@@ -544,8 +649,10 @@ class MinerEngine:
         job_id, prevhash, cb1, cb2, branches, ver, nbits, ntime, _ = job
         btc_target = nbits_to_target(nbits)
         en2_len = max(1, self.en2_size)
-        en2_bytes = os.urandom(en2_len)
-        en2_hex = en2_bytes.hex()
+        with self.sock_lock:
+            self.en2_counter = (self.en2_counter + 1) & ((1 << (en2_len * 8)) - 1)
+            en2_val = self.en2_counter
+        en2_hex = f"{en2_val:0{en2_len * 2}x}"
         merkle = dsha(bytes.fromhex(cb1 + self.en1 + en2_hex + cb2))
         for b in branches:
             merkle = dsha(merkle + bytes.fromhex(b))
@@ -575,7 +682,7 @@ class MinerEngine:
                 time.sleep(0.5)
                 continue
             job = self.current_job
-            if not job or not self.en1:
+            if not job or not self.en1 or not self.authorized:
                 time.sleep(0.05)
                 continue
 
