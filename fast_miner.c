@@ -83,13 +83,10 @@ static inline uint64_t sha256_second_btc_hi64(
     SHA256_MSG_4(w0, w1, w2, w3); SHA256_ROUND_4(s0, s1, w0, 48);
     SHA256_MSG_4(w1, w2, w3, w0); SHA256_ROUND_4(s0, s1, w1, 52);
     SHA256_MSG_4(w2, w3, w0, w1); SHA256_ROUND_4(s0, s1, w2, 56);
+    SHA256_MSG_4(w3, w0, w1, w2); SHA256_ROUND_4(s0, s1, w3, 60);
 
-    SHA256_MSG_4(w3, w0, w1, w2);
-    uint32x4_t t60 = vaddq_u32(w3, vld1q_u32(&K[60]));
-    uint32x4_t s1_60 = vsha256h2q_u32(s1, s0, t60);
-
-    uint32_t h7 = vgetq_lane_u32(s1_60, 3) + 0x5be0cd19u;
-    uint32_t h6 = vgetq_lane_u32(s1_60, 2) + 0x1f83d9abu;
+    uint32_t h7 = vgetq_lane_u32(s1, 3) + 0x5be0cd19u;
+    uint32_t h6 = vgetq_lane_u32(s1, 2) + 0x1f83d9abu;
     uint32_t btc_hi32 = __builtin_bswap32(h7);
     uint32_t btc_lo32 = __builtin_bswap32(h6);
     return ((uint64_t)btc_hi32 << 32) | (uint64_t)btc_lo32;
