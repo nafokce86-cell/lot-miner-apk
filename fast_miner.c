@@ -60,15 +60,32 @@ static inline void sha256_transform_vec(
 }
 
 static inline uint64_t sha256_second_btc_hi64(
-    uint32x4_t w0, uint32x4_t w1, uint32x4_t w2, uint32x4_t w3
+    uint32x4_t w0, uint32x4_t w1,
+    uint32x4_t t2_init, uint32x4_t t3_init
 ) {
     uint32x4_t s0 = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au};
     uint32x4_t s1 = {0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
 
-    SHA256_ROUND_4(s0, s1, w0, 0);
-    SHA256_ROUND_4(s0, s1, w1, 4);
-    SHA256_ROUND_4(s0, s1, w2, 8);
-    SHA256_ROUND_4(s0, s1, w3, 12);
+    uint32x4_t w2 = {0x80000000u, 0u, 0u, 0u};
+    uint32x4_t w3 = {0u, 0u, 0u, 256u};
+
+    uint32x4_t t0 = vaddq_u32(w0, vld1q_u32(&K[0]));
+    uint32x4_t s0_o = s0;
+    s0 = vsha256hq_u32(s0, s1, t0);
+    s1 = vsha256h2q_u32(s1, s0_o, t0);
+
+    uint32x4_t t1 = vaddq_u32(w1, vld1q_u32(&K[4]));
+    s0_o = s0;
+    s0 = vsha256hq_u32(s0, s1, t1);
+    s1 = vsha256h2q_u32(s1, s0_o, t1);
+
+    s0_o = s0;
+    s0 = vsha256hq_u32(s0, s1, t2_init);
+    s1 = vsha256h2q_u32(s1, s0_o, t2_init);
+
+    s0_o = s0;
+    s0 = vsha256hq_u32(s0, s1, t3_init);
+    s1 = vsha256h2q_u32(s1, s0_o, t3_init);
 
     SHA256_MSG_4(w0, w1, w2, w3); SHA256_ROUND_4(s0, s1, w0, 16);
     SHA256_MSG_4(w1, w2, w3, w0); SHA256_ROUND_4(s0, s1, w1, 20);
@@ -100,20 +117,71 @@ static inline uint32_t load_be32(const uint8_t *p) {
     return __builtin_bswap32(v);
 }
 
+static inline int check_one_nonce(
+    uint32x4_t ms0, uint32x4_t ms1,
+    uint32x4_t k0, uint32x4_t t1_pre, uint32x4_t t2_pre, uint32x4_t t3_pre,
+    uint32x4_t t_base, uint32x4_t tail_w1_su0,
+    uint32x4_t blk2_t2, uint32x4_t blk2_t3,
+    uint32_t nonce, uint64_t thresh_hi64
+) {
+    uint32x4_t w0 = vsetq_lane_u32(__builtin_bswap32(nonce), t_base, 3);
+    uint32x4_t w1 = {0x80000000u, 0u, 0u, 0u};
+    uint32x4_t w2 = {0u, 0u, 0u, 0u};
+    uint32x4_t w3 = {0u, 0u, 0u, 640u};
+
+    uint32x4_t s0 = ms0, s1 = ms1;
+
+    uint32x4_t t0 = vaddq_u32(w0, k0);
+    uint32x4_t s0_o = s0;
+    s0 = vsha256hq_u32(s0, s1, t0);
+    s1 = vsha256h2q_u32(s1, s0_o, t0);
+
+    s0_o = s0;
+    s0 = vsha256hq_u32(s0, s1, t1_pre);
+    s1 = vsha256h2q_u32(s1, s0_o, t1_pre);
+
+    s0_o = s0;
+    s0 = vsha256hq_u32(s0, s1, t2_pre);
+    s1 = vsha256h2q_u32(s1, s0_o, t2_pre);
+
+    s0_o = s0;
+    s0 = vsha256hq_u32(s0, s1, t3_pre);
+    s1 = vsha256h2q_u32(s1, s0_o, t3_pre);
+
+    SHA256_MSG_4(w0, w1, w2, w3); SHA256_ROUND_4(s0, s1, w0, 16);
+    w1 = vsha256su1q_u32(tail_w1_su0, w3, w0); SHA256_ROUND_4(s0, s1, w1, 20);
+    SHA256_MSG_4(w2, w3, w0, w1); SHA256_ROUND_4(s0, s1, w2, 24);
+    SHA256_MSG_4(w3, w0, w1, w2); SHA256_ROUND_4(s0, s1, w3, 28);
+
+    SHA256_MSG_4(w0, w1, w2, w3); SHA256_ROUND_4(s0, s1, w0, 32);
+    SHA256_MSG_4(w1, w2, w3, w0); SHA256_ROUND_4(s0, s1, w1, 36);
+    SHA256_MSG_4(w2, w3, w0, w1); SHA256_ROUND_4(s0, s1, w2, 40);
+    SHA256_MSG_4(w3, w0, w1, w2); SHA256_ROUND_4(s0, s1, w3, 44);
+
+    SHA256_MSG_4(w0, w1, w2, w3); SHA256_ROUND_4(s0, s1, w0, 48);
+    SHA256_MSG_4(w1, w2, w3, w0); SHA256_ROUND_4(s0, s1, w1, 52);
+    SHA256_MSG_4(w2, w3, w0, w1); SHA256_ROUND_4(s0, s1, w2, 56);
+    SHA256_MSG_4(w3, w0, w1, w2); SHA256_ROUND_4(s0, s1, w3, 60);
+
+    s0 = vaddq_u32(s0, ms0);
+    s1 = vaddq_u32(s1, ms1);
+
+    return sha256_second_btc_hi64(s0, s1, blk2_t2, blk2_t3) <= thresh_hi64;
+}
+
 static inline void check_two_nonces(
     uint32x4_t ms0, uint32x4_t ms1,
-    uint32x4_t k0, uint32x4_t k4, uint32x4_t k8, uint32x4_t k12,
-    uint32x4_t t_base,
+    uint32x4_t k0, uint32x4_t t1_pre, uint32x4_t t2_pre, uint32x4_t t3_pre,
+    uint32x4_t t_base, uint32x4_t tail_w1_su0,
+    uint32x4_t blk2_t2, uint32x4_t blk2_t3,
     uint32_t nonce_a, uint32_t nonce_b,
-    uint32x4_t tail_w1, uint32x4_t tail_w2, uint32x4_t tail_w3,
-    uint32x4_t blk2_w2, uint32x4_t blk2_w3,
     uint64_t thresh_hi64,
     int *hit_a, int *hit_b
 ) {
     uint32x4_t wa0 = vsetq_lane_u32(__builtin_bswap32(nonce_a), t_base, 3);
     uint32x4_t wb0 = vsetq_lane_u32(__builtin_bswap32(nonce_b), t_base, 3);
-    uint32x4_t wa1 = tail_w1, wa2 = tail_w2, wa3 = tail_w3;
-    uint32x4_t wb1 = tail_w1, wb2 = tail_w2, wb3 = tail_w3;
+    uint32x4_t wa1 = {0x80000000u, 0u, 0u, 0u}, wa2 = {0u, 0u, 0u, 0u}, wa3 = {0u, 0u, 0u, 640u};
+    uint32x4_t wb1 = wa1, wb2 = wa2, wb3 = wa3;
 
     uint32x4_t sa0 = ms0, sa1 = ms1;
     uint32x4_t sb0 = ms0, sb1 = ms1;
@@ -126,34 +194,28 @@ static inline void check_two_nonces(
     sa1 = vsha256h2q_u32(sa1, sa0_o, ta0);
     sb1 = vsha256h2q_u32(sb1, sb0_o, tb0);
 
-    uint32x4_t ta1 = vaddq_u32(wa1, k4);
-    uint32x4_t tb1 = vaddq_u32(wb1, k4);
     sa0_o = sa0; sb0_o = sb0;
-    sa0 = vsha256hq_u32(sa0, sa1, ta1);
-    sb0 = vsha256hq_u32(sb0, sb1, tb1);
-    sa1 = vsha256h2q_u32(sa1, sa0_o, ta1);
-    sb1 = vsha256h2q_u32(sb1, sb0_o, tb1);
+    sa0 = vsha256hq_u32(sa0, sa1, t1_pre);
+    sb0 = vsha256hq_u32(sb0, sb1, t1_pre);
+    sa1 = vsha256h2q_u32(sa1, sa0_o, t1_pre);
+    sb1 = vsha256h2q_u32(sb1, sb0_o, t1_pre);
 
-    uint32x4_t ta2 = vaddq_u32(wa2, k8);
-    uint32x4_t tb2 = vaddq_u32(wb2, k8);
     sa0_o = sa0; sb0_o = sb0;
-    sa0 = vsha256hq_u32(sa0, sa1, ta2);
-    sb0 = vsha256hq_u32(sb0, sb1, tb2);
-    sa1 = vsha256h2q_u32(sa1, sa0_o, ta2);
-    sb1 = vsha256h2q_u32(sb1, sb0_o, tb2);
+    sa0 = vsha256hq_u32(sa0, sa1, t2_pre);
+    sb0 = vsha256hq_u32(sb0, sb1, t2_pre);
+    sa1 = vsha256h2q_u32(sa1, sa0_o, t2_pre);
+    sb1 = vsha256h2q_u32(sb1, sb0_o, t2_pre);
 
-    uint32x4_t ta3 = vaddq_u32(wa3, k12);
-    uint32x4_t tb3 = vaddq_u32(wb3, k12);
     sa0_o = sa0; sb0_o = sb0;
-    sa0 = vsha256hq_u32(sa0, sa1, ta3);
-    sb0 = vsha256hq_u32(sb0, sb1, tb3);
-    sa1 = vsha256h2q_u32(sa1, sa0_o, ta3);
-    sb1 = vsha256h2q_u32(sb1, sb0_o, tb3);
+    sa0 = vsha256hq_u32(sa0, sa1, t3_pre);
+    sb0 = vsha256hq_u32(sb0, sb1, t3_pre);
+    sa1 = vsha256h2q_u32(sa1, sa0_o, t3_pre);
+    sb1 = vsha256h2q_u32(sb1, sb0_o, t3_pre);
 
-        SHA256_MSG_4(wa0, wa1, wa2, wa3); SHA256_ROUND_4(sa0, sa1, wa0, 16);
+    SHA256_MSG_4(wa0, wa1, wa2, wa3); SHA256_ROUND_4(sa0, sa1, wa0, 16);
     SHA256_MSG_4(wb0, wb1, wb2, wb3); SHA256_ROUND_4(sb0, sb1, wb0, 16);
-    SHA256_MSG_4(wa1, wa2, wa3, wa0); SHA256_ROUND_4(sa0, sa1, wa1, 20);
-    SHA256_MSG_4(wb1, wb2, wb3, wb0); SHA256_ROUND_4(sb0, sb1, wb1, 20);
+    wa1 = vsha256su1q_u32(tail_w1_su0, wa3, wa0); SHA256_ROUND_4(sa0, sa1, wa1, 20);
+    wb1 = vsha256su1q_u32(tail_w1_su0, wb3, wb0); SHA256_ROUND_4(sb0, sb1, wb1, 20);
     SHA256_MSG_4(wa2, wa3, wa0, wa1); SHA256_ROUND_4(sa0, sa1, wa2, 24);
     SHA256_MSG_4(wb2, wb3, wb0, wb1); SHA256_ROUND_4(sb0, sb1, wb2, 24);
     SHA256_MSG_4(wa3, wa0, wa1, wa2); SHA256_ROUND_4(sa0, sa1, wa3, 28);
@@ -182,8 +244,8 @@ static inline void check_two_nonces(
     sb0 = vaddq_u32(sb0, ms0);
     sb1 = vaddq_u32(sb1, ms1);
 
-    uint64_t ha = sha256_second_btc_hi64(sa0, sa1, blk2_w2, blk2_w3);
-    uint64_t hb = sha256_second_btc_hi64(sb0, sb1, blk2_w2, blk2_w3);
+    uint64_t ha = sha256_second_btc_hi64(sa0, sa1, blk2_t2, blk2_t3);
+    uint64_t hb = sha256_second_btc_hi64(sb0, sb1, blk2_t2, blk2_t3);
     *hit_a = (ha <= thresh_hi64);
     *hit_b = (hb <= thresh_hi64);
 }
@@ -199,26 +261,29 @@ uint32_t mine_batch(const uint8_t header76[76], uint32_t start_nonce, uint32_t c
     sha256_transform_vec(&ms0, &ms1, b0, b1, b2, b3);
 
     uint32x4_t t_base = {load_be32(header76 + 64), load_be32(header76 + 68), load_be32(header76 + 72), 0u};
-    uint32x4_t k0  = vld1q_u32(&K[0]);
-    uint32x4_t k4  = vld1q_u32(&K[4]);
-    uint32x4_t k8  = vld1q_u32(&K[8]);
-    uint32x4_t k12 = vld1q_u32(&K[12]);
+    uint32x4_t k0 = vld1q_u32(&K[0]);
 
     const uint32x4_t tail_w1 = {0x80000000u, 0u, 0u, 0u};
     const uint32x4_t tail_w2 = {0u, 0u, 0u, 0u};
     const uint32x4_t tail_w3 = {0u, 0u, 0u, 640u};
+    uint32x4_t t1_pre = vaddq_u32(tail_w1, vld1q_u32(&K[4]));
+    uint32x4_t t2_pre = vaddq_u32(tail_w2, vld1q_u32(&K[8]));
+    uint32x4_t t3_pre = vaddq_u32(tail_w3, vld1q_u32(&K[12]));
+    uint32x4_t tail_w1_su0 = vsha256su0q_u32(tail_w1, tail_w2);
+
     const uint32x4_t blk2_w2 = {0x80000000u, 0u, 0u, 0u};
     const uint32x4_t blk2_w3 = {0u, 0u, 0u, 256u};
+    uint32x4_t blk2_t2 = vaddq_u32(blk2_w2, vld1q_u32(&K[8]));
+    uint32x4_t blk2_t3 = vaddq_u32(blk2_w3, vld1q_u32(&K[12]));
 
     uint32_t i = 0;
     for (; i + 2 <= count; i += 2) {
         uint32_t n0 = start_nonce + i;
         int hit_a = 0, hit_b = 0;
         check_two_nonces(
-            ms0, ms1, k0, k4, k8, k12, t_base,
-            n0, n0 + 1,
-            tail_w1, tail_w2, tail_w3, blk2_w2, blk2_w3,
-            thresh_hi64, &hit_a, &hit_b
+            ms0, ms1, k0, t1_pre, t2_pre, t3_pre,
+            t_base, tail_w1_su0, blk2_t2, blk2_t3,
+            n0, n0 + 1, thresh_hi64, &hit_a, &hit_b
         );
         if (hit_a) {
             *found_nonce = n0;
@@ -231,14 +296,11 @@ uint32_t mine_batch(const uint8_t header76[76], uint32_t start_nonce, uint32_t c
     }
     if (i < count) {
         uint32_t n = start_nonce + i;
-        int hit_a = 0, hit_b = 0;
-        check_two_nonces(
-            ms0, ms1, k0, k4, k8, k12, t_base,
-            n, n,
-            tail_w1, tail_w2, tail_w3, blk2_w2, blk2_w3,
-            thresh_hi64, &hit_a, &hit_b
-        );
-        if (hit_a) {
+        if (check_one_nonce(
+            ms0, ms1, k0, t1_pre, t2_pre, t3_pre,
+            t_base, tail_w1_su0, blk2_t2, blk2_t3,
+            n, thresh_hi64
+        )) {
             *found_nonce = n;
             return i + 1;
         }
