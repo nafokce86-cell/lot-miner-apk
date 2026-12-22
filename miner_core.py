@@ -18,6 +18,7 @@ POOLS = [
 ]
 
 DIFF1_TARGET = 0x00000000FFFF0000000000000000000000000000000000000000000000000000
+LOT_TICKET_TARGET = 0x00000FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF
 dsha = lambda b: hashlib.sha256(hashlib.sha256(b).digest()).digest()
 
 def get_android_data_dir() -> str:
@@ -154,6 +155,7 @@ class MinerEngine:
         self.bat_pct = 100
         self.bat_plugged = True
         self.thermal_state = "OK"
+
 
         self.tickets_sent = 0
         self.shares_found = 0
@@ -349,7 +351,6 @@ class MinerEngine:
         except Exception:
             pass
 
-
     def _rank_pools_by_latency(self):
         scored = []
         for idx, (host, port) in enumerate(POOLS):
@@ -421,6 +422,7 @@ class MinerEngine:
                 self.pool_sock = None
         self.save_stats()
 
+
     def connect_pool(self):
         total = len(self.pools)
         for step in range(total):
@@ -442,7 +444,6 @@ class MinerEngine:
             except Exception:
                 continue
         return None, ""
-
 
     def _send_pool_json(self, payload: dict):
         with self.sock_lock:
@@ -560,7 +561,6 @@ class MinerEngine:
                     elif self.thermal_state == "THROTTLE":
                         self.log_text = f"ЗАЩИТА {self.thermal_mode}: 1 ядро CPU ({self.bat_temp}°C | {self.bat_pct}%)"
                     self.save_stats()
-
 
                 try:
                     raw = p_sock.recv(4096).decode("utf-8", errors="ignore")
@@ -701,13 +701,13 @@ class MinerEngine:
                 self.save_stats()
                 time.sleep(1.5)
 
-
     def _on_share_found(self, prevhash, header, win_nonce, btc_target, job_id, en2, ntime, ver_bits_hex=None):
         h = dsha(header)[::-1]
         h_int = int.from_bytes(h, "big")
         share_diff = (DIFF1_TARGET / h_int) if h_int > 0 else 0.0
         is_btc_block = h_int <= btc_target
         is_pool_share = h_int <= self.pool_target
+        is_lot_ticket = h_int <= LOT_TICKET_TARGET
 
         if (is_pool_share or is_btc_block) and self.authorized:
             cur_job = self.current_job
@@ -729,7 +729,8 @@ class MinerEngine:
         send_ticket = False
         is_new_record = False
         with self.hash_lock:
-            self.shares_found += 1
+            if is_pool_share or is_btc_block:
+                self.shares_found += 1
             if share_diff > self.best_difficulty:
                 self.best_difficulty = share_diff
                 is_new_record = True
@@ -738,7 +739,7 @@ class MinerEngine:
                 self.log_text = f"БЛОК BITCOIN ДОБЫТ на {self.active_pool}!"
             elif is_new_record:
                 self.log_text = f"НОВЫЙ РЕКОРД СЛОЖНОСТИ: {format_diff(share_diff)}"
-            if prevhash != self.last_ticket_prevhash:
+            if is_lot_ticket and prevhash != self.last_ticket_prevhash:
                 self.last_ticket_prevhash = prevhash
                 send_ticket = True
 
@@ -828,7 +829,7 @@ class MinerEngine:
                     nonce = end_nonce
                     continue
                 found_c.value = 0
-                c_target = self.pool_target
+                c_target = max(self.pool_target, LOT_TICKET_TARGET)
                 thresh_hi64 = target_to_hi64_thresh(c_target)
                 step = self.c_miner.mine_batch(
                     prefix,
@@ -854,7 +855,7 @@ class MinerEngine:
                         break
                     nonce += 1
                     header = prefix + struct.pack("<I", nonce)
-                    if int.from_bytes(dsha(header)[::-1], "big") <= self.pool_target:
+                    if int.from_bytes(dsha(header)[::-1], "big") <= max(self.pool_target, LOT_TICKET_TARGET):
                         self._on_share_found(prevhash, header, nonce, btc_target, job_id, en2, ntime, ver_bits_hex)
                 with self.hash_lock:
                     self.total_hashes += 15000
