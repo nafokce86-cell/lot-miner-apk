@@ -2,6 +2,7 @@ import gzip
 import hashlib
 import json
 import os
+import random
 import re
 import socket
 import threading
@@ -9,6 +10,11 @@ import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+try:
+    import paho.mqtt.client as mqtt
+except Exception:
+    mqtt = None
 
 CONSENSUS_VERSION = 3
 TEST_MODE = True
@@ -27,6 +33,25 @@ MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024
 MAX_TICKETS_PER_IP_ROUND = 2
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 PEER_RE = re.compile(r"^https?://[a-zA-Z0-9.-]+:\d{1,5}$")
+BROKER_RE = re.compile(r"^[a-zA-Z0-9.-]+:\d{1,5}$")
+
+MQTT_TOPIC_BUS = "blt_network_v3/global_bus"
+MQTT_TOPIC_SYNC = "blt_network_v3/state_sync"
+
+DEFAULT_MQTT_BROKERS = [
+    ("https://hivemq.com", 1883),
+    ("broker.emqx.io", 1883),
+    ("test.mosquitto.org", 1883),
+    ("mqtt.eclipseprojects.io", 1883),
+    ("https://mqttdashboard.com", 1883),
+    ("https://mqtthq.com", 1883),
+    ("mqtt.fluux.io", 1883),
+    ("broker.flespi.io", 1883),
+    ("mqtt.dioty.co", 1883),
+    ("broker.thingsboard.cloud", 1883),
+    ("https://bevywise.com", 1883),
+    ("broker.shiftr.io", 1883),
+]
 
 SEED_PEERS = []
 
@@ -57,9 +82,11 @@ def compute_state_root(accounts: dict, unissued_pool: int, total_burned: int, bl
 class MobileP2PNode:
     def __init__(self, data_dir="."):
         self.lock = threading.RLock()
+        self.node_id = f"blt_{random.randint(100000, 999999)}_{int(time.time()) % 10000}"
         self.state_file = os.path.join(data_dir, "blt_chain_android.json.gz")
         self.legacy_state_file = os.path.join(data_dir, "lot_chain_android.json")
         self.peers_file = os.path.join(data_dir, "blt_peers_android.json")
+        self.relays_file = os.path.join(data_dir, "blt_relays_android.json")
         self.unissued_pool = MAX_SUPPLY
         self.total_burned = 0
         self.lot_height = 0
@@ -77,9 +104,119 @@ class MobileP2PNode:
         self.ip_round_counts = {}
         self.peers = set(SEED_PEERS)
         self.active_peers = set()
+        self.relays = {}
+        self.active_relays = set()
+        self.mqtt_clients = {}
         self.last_api_check = 0.0
+        self.last_sync_req_ts = 0.0
+        self.load_relays()
         self.load_peers()
         self.load_state()
+
+    def _clean_broker_addr(self, raw_addr: str) -> str:
+        s = str(raw_addr).strip().lower()
+        for prefix in ("https://", "http://", "tcp://", "mqtt://", "wss://", "ws://"):
+            if s.startswith(prefix):
+                s = s[len(prefix):]
+        s = s.split("/", 1)[0].strip()
+        if ":" not in s:
+            s += ":1883"
+        return s if BROKER_RE.match(s) else ""
+
+    def load_relays(self):
+        with self.lock:
+            for host, port in DEFAULT_MQTT_BROKERS:
+                ep = self._clean_broker_addr(f"{host}:{port}")
+                if ep:
+                    self.relays[ep] = {"health": 80, "rtt": 999.0}
+            if os.path.exists(self.relays_file):
+                try:
+                    with open(self.relays_file, "r", encoding="utf-8") as f:
+                        saved = json.load(f)
+                    if isinstance(saved, dict):
+                        for k, v in saved.items():
+                            ep = self._clean_broker_addr(k)
+                            if ep and isinstance(v, dict):
+                                h = int(v.get("health", 50))
+                                if h > 0:
+                                    self.relays[ep] = {"health": min(100, h), "rtt": float(v.get("rtt", 999.0))}
+                except Exception:
+                    pass
+
+    def save_relays(self):
+        with self.lock:
+            try:
+                tmp = self.relays_file + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(self.relays, f, ensure_ascii=False)
+                os.replace(tmp, self.relays_file)
+            except Exception:
+                pass
+
+    def add_relay(self, raw_addr: str) -> bool:
+        ep = self._clean_broker_addr(raw_addr)
+        if not ep:
+            return False
+        with self.lock:
+            if ep not in self.relays and len(self.relays) < 40:
+                self.relays[ep] = {"health": 70, "rtt": 500.0}
+                self.save_relays()
+                return True
+        return False
+
+    def health_check_relays(self):
+        with self.lock:
+            candidates = list(self.relays.keys())
+        if len(candidates) < 12:
+            for host, port in DEFAULT_MQTT_BROKERS:
+                ep = self._clean_broker_addr(f"{host}:{port}")
+                if ep and ep not in candidates:
+                    candidates.append(ep)
+
+        def _probe(ep):
+            host, port_s = ep.rsplit(":", 1)
+            port = int(port_s)
+            try:
+                t0 = time.monotonic()
+                s = socket.create_connection((host, port), timeout=2.2)
+                rtt = round((time.monotonic() - t0) * 1000.0, 1)
+                s.close()
+                return ep, True, rtt
+            except Exception:
+                return ep, False, 9999.0
+
+        results = []
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for res in pool.map(_probe, candidates[:30]):
+                results.append(res)
+
+        with self.lock:
+            for ep, ok, rtt in results:
+                cur = self.relays.get(ep, {"health": 60, "rtt": 999.0})
+                if ok:
+                    cur["health"] = min(100, int(cur["health"]) + 10)
+                    cur["rtt"] = rtt
+                    self.relays[ep] = cur
+                else:
+                    new_h = int(cur["health"]) - 25
+                    if new_h <= 0 and len(self.relays) > 12:
+                        self.relays.pop(ep, None)
+                    else:
+                        cur["health"] = max(0, new_h)
+                        cur["rtt"] = 9999.0
+                        self.relays[ep] = cur
+
+            alive_sorted = sorted(
+                [(ep, info) for ep, info in self.relays.items() if info["health"] > 0 and info["rtt"] < 9000.0],
+                key=lambda x: (x[1]["rtt"], -x[1]["health"])
+            )
+            if len(alive_sorted) > 12:
+                keep = set(ep for ep, _ in alive_sorted[:24])
+                for ep in list(self.relays.keys()):
+                    if ep not in keep and self.relays[ep]["health"] <= 20:
+                        del self.relays[ep]
+            self.save_relays()
+            return [ep for ep, _ in alive_sorted[:12]]
 
     def _is_valid_peer_url(self, url: str) -> bool:
         if not PEER_RE.match(url):
@@ -258,7 +395,6 @@ class MobileP2PNode:
             return False
 
 
-
     def export_full_state(self) -> dict:
         with self.lock:
             self.state_root = compute_state_root(self.accounts, self.unissued_pool, self.total_burned, self.lot_height)
@@ -398,7 +534,6 @@ class MobileP2PNode:
 
 
 
-
     def get_account(self, btc_address: str, current_btc_height: int) -> dict:
         if btc_address not in self.accounts:
             self.accounts[btc_address] = {
@@ -451,7 +586,7 @@ class MobileP2PNode:
                 if header_bytes[4:36] != exp_prev:
                     return False, "Отказ: билет от устаревшего или чужого блока BTC"
 
-            if source_ip and source_ip != "local":
+            if source_ip and source_ip not in ("local", "mqtt"):
                 if self.ip_round_counts.get(source_ip, 0) >= MAX_TICKETS_PER_IP_ROUND:
                     return False, "Лимит билетов с одного IP в раунде"
 
@@ -464,7 +599,7 @@ class MobileP2PNode:
                 return False, "Билет уже в кубышке"
 
             self.used_headers.add(header_hex)
-            if source_ip and source_ip != "local":
+            if source_ip and source_ip not in ("local", "mqtt"):
                 self.ip_round_counts[source_ip] = self.ip_round_counts.get(source_ip, 0) + 1
 
             share_hash = hashlib.sha256(dsha(header_bytes) + btc_address.encode()).hexdigest()
@@ -482,7 +617,7 @@ class MobileP2PNode:
             self.save_state()
             if broadcast:
                 broadcast_gossip(self, {"type": "share", "btc_address": btc_address, "header_hex": header_hex})
-            return True, f"Билет принят в P2P-кубышку ({len(self.current_pot)} уч.)"
+            return True, f"Билет принят в кубышку ({len(self.current_pot)} уч.)"
 
     def close_pot(self, btc_height: int, btc_hash: str):
         with self.lock:
@@ -570,13 +705,27 @@ class MobileP2PNode:
             self.state_root = compute_state_root(self.accounts, self.unissued_pool, self.total_burned, self.lot_height)
             self.save_state()
 
-
+def _mqtt_publish_msg(p2p_node, topic: str, payload: dict):
+    if mqtt is None:
+        return
+    payload["sender_node"] = p2p_node.node_id
+    payload["consensus_version"] = CONSENSUS_VERSION
+    raw = json.dumps(payload, ensure_ascii=False)
+    with p2p_node.lock:
+        clients = list(p2p_node.mqtt_clients.values())
+    for cl in clients:
+        try:
+            cl.publish(topic, raw, qos=0)
+        except Exception:
+            pass
 
 def broadcast_gossip(p2p_node, payload: dict):
     my_url = f"http://{get_local_ip()}:8545"
     payload["sender_peer"] = my_url
     payload["consensus_version"] = CONSENSUS_VERSION
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    _mqtt_publish_msg(p2p_node, MQTT_TOPIC_BUS, dict(payload))
 
     def _send_one(peer):
         try:
@@ -592,6 +741,150 @@ def broadcast_gossip(p2p_node, payload: dict):
             pool.map(_send_one, targets[:25])
 
     threading.Thread(target=_send, daemon=True).start()
+
+def _handle_mqtt_message(p2p_node, topic: str, raw_bytes: bytes):
+    try:
+        if len(raw_bytes) > MAX_HTTP_BODY_BYTES:
+            return
+        if raw_bytes[:2] == b"\x1f\x8b":
+            raw_bytes = gzip.decompress(raw_bytes)
+        msg = json.loads(raw_bytes.decode("utf-8"))
+        if not isinstance(msg, dict):
+            return
+        if msg.get("sender_node") == p2p_node.node_id:
+            return
+        if msg.get("consensus_version", 1) != CONSENSUS_VERSION:
+            return
+
+        for rel in msg.get("relays", [])[:6]:
+            if isinstance(rel, str):
+                p2p_node.add_relay(rel)
+
+        m_type = msg.get("type")
+        if topic == MQTT_TOPIC_BUS:
+            if m_type == "share":
+                addr = msg.get("btc_address")
+                hdr = msg.get("header_hex")
+                if isinstance(addr, str) and isinstance(hdr, str):
+                    p2p_node.submit_share(addr, hdr, broadcast=False, source_ip="mqtt")
+            elif m_type == "ping":
+                rem_h = int(msg.get("lot_height", 0))
+                rem_root = str(msg.get("state_root", ""))
+                rem_pot = int(msg.get("pot_count", 0))
+                with p2p_node.lock:
+                    need_sync = (
+                        rem_h > p2p_node.lot_height
+                        or (rem_h == p2p_node.lot_height and rem_root and rem_root != p2p_node.state_root)
+                        or (rem_h == p2p_node.lot_height and rem_pot > len(p2p_node.current_pot))
+                    )
+                    now = time.time()
+                    can_req = (now - p2p_node.last_sync_req_ts) >= 20.0
+                    if need_sync and can_req:
+                        p2p_node.last_sync_req_ts = now
+                if need_sync and can_req:
+                    _mqtt_publish_msg(p2p_node, MQTT_TOPIC_SYNC, {"type": "req_state", "target_node": msg.get("sender_node", "")})
+        elif topic == MQTT_TOPIC_SYNC:
+            if m_type == "req_state":
+                tgt = msg.get("target_node", "")
+                if not tgt or tgt == p2p_node.node_id:
+                    st = p2p_node.export_full_state()
+                    st["type"] = "full_state"
+                    st["sender_node"] = p2p_node.node_id
+                    raw_gz = gzip.compress(json.dumps(st, ensure_ascii=False).encode("utf-8"), compresslevel=6)
+                    if len(raw_gz) <= 240_000:
+                        with p2p_node.lock:
+                            clients = list(p2p_node.mqtt_clients.values())
+                        for cl in clients[:1]:
+                            try:
+                                cl.publish(MQTT_TOPIC_SYNC, raw_gz, qos=0)
+                            except Exception:
+                                pass
+            elif m_type == "full_state":
+                p2p_node.import_full_state(msg)
+    except Exception:
+        pass
+
+def _mqtt_supervisor_loop(p2p_node):
+    if mqtt is None:
+        return
+    last_hc = 0.0
+    last_beacon = 0.0
+    while True:
+        now = time.time()
+        if now - last_hc >= 600.0 or len(p2p_node.active_relays) < 2:
+            last_hc = now
+            best_list = p2p_node.health_check_relays()
+            desired = set(best_list[:2])
+            with p2p_node.lock:
+                cur_eps = list(p2p_node.mqtt_clients.keys())
+            for ep in cur_eps:
+                if ep not in desired:
+                    with p2p_node.lock:
+                        cl = p2p_node.mqtt_clients.pop(ep, None)
+                        p2p_node.active_relays.discard(ep)
+                    if cl:
+                        try:
+                            cl.loop_stop()
+                            cl.disconnect()
+                        except Exception:
+                            pass
+            for ep in desired:
+                with p2p_node.lock:
+                    already = ep in p2p_node.mqtt_clients
+                if already:
+                    continue
+                try:
+                    host, port_s = ep.rsplit(":", 1)
+                    port = int(port_s)
+                    cid = f"{p2p_node.node_id}_{random.randint(10, 99)}"
+                    if hasattr(mqtt, "CallbackAPIVersion"):
+                        cl = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=cid, protocol=mqtt.MQTTv311)
+                    else:
+                        cl = mqtt.Client(client_id=cid, protocol=mqtt.MQTTv311)
+
+                    def _make_on_connect(broker_ep):
+                        def _on_connect(client, userdata, flags, reason_code, properties=None):
+                            if reason_code == 0 or str(reason_code) == "Success":
+                                client.subscribe(MQTT_TOPIC_BUS, qos=0)
+                                client.subscribe(MQTT_TOPIC_SYNC, qos=0)
+                                with p2p_node.lock:
+                                    p2p_node.active_relays.add(broker_ep)
+                        return _on_connect
+
+                    def _make_on_disconnect(broker_ep):
+                        def _on_disconnect(client, userdata, *args):
+                            with p2p_node.lock:
+                                p2p_node.active_relays.discard(broker_ep)
+                        return _on_disconnect
+
+                    def _on_message(client, userdata, msg):
+                        _handle_mqtt_message(p2p_node, msg.topic, msg.payload)
+
+                    cl.on_connect = _make_on_connect(ep)
+                    cl.on_disconnect = _make_on_disconnect(ep)
+                    cl.on_message = _on_message
+                    cl.connect_async(host, port, keepalive=45)
+                    cl.loop_start()
+                    with p2p_node.lock:
+                        p2p_node.mqtt_clients[ep] = cl
+                except Exception:
+                    pass
+
+        if now - last_beacon >= 25.0:
+            last_beacon = now
+            with p2p_node.lock:
+                st_root = p2p_node.state_root
+                l_h = p2p_node.lot_height
+                p_cnt = len(p2p_node.current_pot)
+                rel_sample = list(p2p_node.active_relays)[:4]
+            _mqtt_publish_msg(p2p_node, MQTT_TOPIC_BUS, {
+                "type": "ping",
+                "lot_height": l_h,
+                "state_root": st_root,
+                "pot_count": p_cnt,
+                "relays": rel_sample,
+            })
+        time.sleep(10)
 
 def start_mobile_p2p_server(p2p_node, port=8545):
     class MobileP2PHandler(BaseHTTPRequestHandler):
@@ -633,7 +926,7 @@ def start_mobile_p2p_server(p2p_node, port=8545):
                         "lot_height": p2p_node.lot_height,
                         "btc_height": p2p_node.last_btc_height,
                         "state_root": p2p_node.state_root,
-                        "peers_count": len(p2p_node.active_peers),
+                        "peers_count": len(p2p_node.active_peers) + len(p2p_node.active_relays),
                         "pot_count": len(p2p_node.current_pot),
                         "recent_tickets": p2p_node.recent_tickets[:10],
                         "accounts": {k: {"balance": str(v["balance"])} for k, v in p2p_node.accounts.items()}
@@ -785,5 +1078,6 @@ def start_mobile_p2p_server(p2p_node, port=8545):
         time.sleep(1.5)
         threading.Thread(target=run_http, daemon=True).start()
         threading.Thread(target=udp_and_sync, daemon=True).start()
+        threading.Thread(target=_mqtt_supervisor_loop, args=(p2p_node,), daemon=True).start()
 
     threading.Thread(target=_delayed_start, daemon=True).start()
