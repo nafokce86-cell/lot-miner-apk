@@ -137,7 +137,7 @@ def format_diff(val: float) -> str:
     return f"{val:.4f}"
 
 class MinerEngine:
-    def __init__(self, data_dir=None, client_tag="NerdMinerV2"):
+    def __init__(self, data_dir=None, client_tag="NerdMinerV2", start_p2p=True):
         self.data_dir = data_dir or get_android_data_dir()
         os.makedirs(self.data_dir, exist_ok=True)
         self.client_tag = client_tag or "NerdMinerV2"
@@ -190,7 +190,8 @@ class MinerEngine:
         self.c_miner = load_c_miner()
         self._load_saved_state()
         self.p2p = MobileP2PNode(data_dir=self.data_dir)
-        start_mobile_p2p_server(self.p2p, port=8545)
+        if start_p2p:
+            start_mobile_p2p_server(self.p2p, port=8545)
 
     def _load_saved_state(self):
         try:
@@ -236,6 +237,7 @@ class MinerEngine:
 
         self.effective_cores = target
         self.thermal_state = state
+
 
     def set_thermal_mode(self, mode: str):
         self.thermal_mode = "FARM" if str(mode).upper() == "FARM" else "ECO"
@@ -351,6 +353,7 @@ class MinerEngine:
         except Exception:
             pass
 
+
     def _rank_pools_by_latency(self):
         scored = []
         for idx, (host, port) in enumerate(POOLS):
@@ -422,7 +425,6 @@ class MinerEngine:
                 self.pool_sock = None
         self.save_stats()
 
-
     def connect_pool(self):
         total = len(self.pools)
         for step in range(total):
@@ -475,6 +477,8 @@ class MinerEngine:
             return True
         except Exception:
             return False
+
+
 
     def pool_reader_loop(self):
         t0 = time.time()
@@ -801,6 +805,7 @@ class MinerEngine:
         job_id = prevhash = en2 = ntime = ""
         ver_bits_hex = None
         nonce = start_nonce = end_nonce = 0
+        exhausted = False
         found_c = ctypes.c_uint32(0)
 
         while self.running:
@@ -817,16 +822,18 @@ class MinerEngine:
                 ver_roll_step = 0
                 prefix, btc_target, job_id, prevhash, en2, ntime, start_nonce, end_nonce, ver_bits_hex = self._build_work_prefix(job, tid, ver_roll_step)
                 nonce = start_nonce
-            elif nonce >= end_nonce:
+                exhausted = False
+            elif exhausted:
                 ver_roll_step += 1
                 prefix, btc_target, job_id, prevhash, en2, ntime, start_nonce, end_nonce, ver_bits_hex = self._build_work_prefix(job, tid, ver_roll_step)
                 nonce = start_nonce
+                exhausted = False
 
             if self.c_miner:
-                remain = end_nonce - nonce
+                remain = (end_nonce - nonce) + 1
                 batch = min(3_000_000, remain)
                 if batch <= 0:
-                    nonce = end_nonce
+                    exhausted = True
                     continue
                 found_c.value = 0
                 c_target = max(self.pool_target, LOT_TICKET_TARGET)
@@ -842,21 +849,30 @@ class MinerEngine:
                     win_nonce = found_c.value
                     header = prefix + struct.pack("<I", win_nonce)
                     self._on_share_found(prevhash, header, win_nonce, btc_target, job_id, en2, ntime, ver_bits_hex)
-                    nonce = win_nonce + 1
                     with self.hash_lock:
                         self.total_hashes += step
+                    if win_nonce >= end_nonce:
+                        exhausted = True
+                    else:
+                        nonce = win_nonce + 1
                 else:
-                    nonce += batch
                     with self.hash_lock:
                         self.total_hashes += batch
+                    if nonce + batch - 1 >= end_nonce:
+                        exhausted = True
+                    else:
+                        nonce += batch
             else:
                 for _ in range(15000):
-                    if not self.running or self.job_version != local_ver or tid >= self.effective_cores or nonce >= end_nonce:
+                    if not self.running or self.job_version != local_ver or tid >= self.effective_cores or exhausted:
                         break
-                    nonce += 1
                     header = prefix + struct.pack("<I", nonce)
                     if int.from_bytes(dsha(header)[::-1], "big") <= max(self.pool_target, LOT_TICKET_TARGET):
                         self._on_share_found(prevhash, header, nonce, btc_target, job_id, en2, ntime, ver_bits_hex)
+                    if nonce >= end_nonce:
+                        exhausted = True
+                    else:
+                        nonce += 1
                 with self.hash_lock:
                     self.total_hashes += 15000
                 time.sleep(0.001)
