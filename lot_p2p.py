@@ -10,7 +10,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-CONSENSUS_VERSION = 2
+CONSENSUS_VERSION = 3
 TEST_MODE = True
 START_QUORUM = 1 if TEST_MODE else 100
 WARMUP_BLOCKS = 0 if TEST_MODE else 288
@@ -18,21 +18,22 @@ MIN_SHARES_7D = 1 if TEST_MODE else 144
 COOLDOWN_BLOCKS = 3
 TOP_WINNER_COOLDOWN_BLOCKS = 4
 MAX_LUCK_MULTIPLIER = 3.0
-HISTORY_WINDOW_BLOCKS = 1008
+HISTORY_WINDOW_BLOCKS = 144
 DECIMALS = 10**18
 MAX_SUPPLY = 21_000_000 * DECIMALS
 LOT_TICKET_TARGET = 0x00000FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF
 UDP_BEACON_PORT = 8546
 MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024
+MAX_TICKETS_PER_IP_ROUND = 2
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 PEER_RE = re.compile(r"^https?://[a-zA-Z0-9.-]+:\d{1,5}$")
 
-SEED_PEERS = [
-    "http://" + "192.168.1.3:8545",
-]
+SEED_PEERS = []
 
 dsha = lambda b: hashlib.sha256(hashlib.sha256(b).digest()).digest()
 
+def btc_hash_to_header_prevhash(btc_hash_hex: str) -> bytes:
+    return bytes.fromhex(btc_hash_hex)[::-1]
 
 def get_local_ip():
     try:
@@ -43,7 +44,6 @@ def get_local_ip():
         return ip
     except Exception:
         return "127.0.0.1"
-
 
 def compute_state_root(accounts: dict, unissued_pool: int, total_burned: int, blt_height: int) -> str:
     h = hashlib.sha256()
@@ -74,6 +74,7 @@ class MobileP2PNode:
         self.recent_tickets = []
         self.recent_shares = []
         self.used_headers = set()
+        self.ip_round_counts = {}
         self.peers = set(SEED_PEERS)
         self.active_peers = set()
         self.last_api_check = 0.0
@@ -136,9 +137,9 @@ class MobileP2PNode:
 
 
     def _prune_inactive_accounts(self):
-        if len(self.accounts) <= 1000 or self.last_btc_height <= 0:
+        if len(self.accounts) <= 500 or self.last_btc_height <= 0:
             return
-        cutoff = self.last_btc_height - 4320
+        cutoff = self.last_btc_height - 1008
         to_del = []
         for addr, info in self.accounts.items():
             if addr in self.current_pot:
@@ -193,7 +194,7 @@ class MobileP2PNode:
         except Exception:
             return False
 
-    def _pot_share_hash(item) -> str:
+    def _pot_share_hash(self, item) -> str:
         if isinstance(item, dict):
             return str(item.get("share_hash", "")).lower()
         return str(item).lower()
@@ -257,6 +258,7 @@ class MobileP2PNode:
             return False
 
 
+
     def export_full_state(self) -> dict:
         with self.lock:
             self.state_root = compute_state_root(self.accounts, self.unissued_pool, self.total_burned, self.lot_height)
@@ -275,7 +277,7 @@ class MobileP2PNode:
                 "round_history": self.round_history[-HISTORY_WINDOW_BLOCKS:],
                 "recent_tickets": self.recent_tickets[:30],
                 "recent_shares": self.recent_shares[:20],
-                "used_headers": list(self.used_headers)[-3000:],
+                "used_headers": list(self.used_headers)[-500:],
             }
 
     def import_full_state(self, data: dict) -> bool:
@@ -299,27 +301,24 @@ class MobileP2PNode:
                     return False
                 if remote_unissued != self.unissued_pool or remote_burned != self.total_burned:
                     return False
-            if remote_h > self.lot_height:
-                if self.lot_height > 0 and remote_lot_hash == self.last_lot_hash:
-                    return False
-                if remote_unissued > self.unissued_pool:
+            if remote_h > self.lot_height and self.lot_height > 0:
+                if remote_lot_hash == self.last_lot_hash or remote_unissued > self.unissued_pool:
                     return False
                 if (remote_h - self.lot_height) > 50:
                     return False
                 hist = data.get("round_history", [])
-                if self.lot_height > 0:
-                    linked = any(
-                        int(r.get("lot_height", -1)) == self.lot_height
-                        and str(r.get("lot_hash", "")).lower() == self.last_lot_hash
-                        for r in hist
-                    )
-                    if not linked:
-                        return False
+                linked = any(
+                    int(r.get("lot_height", -1)) == self.lot_height
+                    and str(r.get("lot_hash", "")).lower() == self.last_lot_hash
+                    for r in hist
+                )
+                if not linked:
+                    return False
 
             if self.last_btc_height > 0 and remote_btc > 0:
                 if remote_btc < self.last_btc_height and remote_h >= self.lot_height:
                     return False
-                if (remote_h - self.lot_height) > (remote_btc - self.last_btc_height + 2):
+                if self.lot_height > 0 and (remote_h - self.lot_height) > (remote_btc - self.last_btc_height + 2):
                     return False
 
             better_chain = remote_h > self.lot_height
@@ -348,12 +347,12 @@ class MobileP2PNode:
                     h for h in data.get("used_headers", [])
                     if isinstance(h, str) and len(h) == 160
                 )
+                if better_chain:
+                    self.ip_round_counts.clear()
                 self.state_root = compute_state_root(self.accounts, self.unissued_pool, self.total_burned, self.lot_height)
                 self.save_state()
                 return True
         return False
-
-
 
     def save_state(self):
         with self.lock:
@@ -397,6 +396,9 @@ class MobileP2PNode:
                 self.used_headers = set(data.get("used_headers", []))
                 self.state_root = compute_state_root(self.accounts, self.unissued_pool, self.total_burned, self.lot_height)
 
+
+
+
     def get_account(self, btc_address: str, current_btc_height: int) -> dict:
         if btc_address not in self.accounts:
             self.accounts[btc_address] = {
@@ -426,7 +428,7 @@ class MobileP2PNode:
         with self.lock:
             return self.last_btc_height, self.last_btc_hash
 
-    def submit_share(self, btc_address: str, header_hex: str, broadcast: bool = True) -> tuple[bool, str]:
+    def submit_share(self, btc_address: str, header_hex: str, broadcast: bool = True, source_ip: str = "local") -> tuple[bool, str]:
         btc_address = str(btc_address).strip()
         header_hex = str(header_hex).strip().lower()
         if not (btc_address.startswith("1") or btc_address.startswith("3") or btc_address.startswith("bc1")) or len(btc_address) < 26:
@@ -444,6 +446,15 @@ class MobileP2PNode:
 
         with self.lock:
             btc_height = self.last_btc_height
+            if self.last_btc_hash and HEX64_RE.match(self.last_btc_hash):
+                exp_prev = btc_hash_to_header_prevhash(self.last_btc_hash)
+                if header_bytes[4:36] != exp_prev:
+                    return False, "Отказ: билет от устаревшего или чужого блока BTC"
+
+            if source_ip and source_ip != "local":
+                if self.ip_round_counts.get(source_ip, 0) >= MAX_TICKETS_PER_IP_ROUND:
+                    return False, "Лимит билетов с одного IP в раунде"
+
             if header_hex in self.used_headers:
                 return False, "Эта шара уже использована"
             acc = self.get_account(btc_address, btc_height)
@@ -453,12 +464,15 @@ class MobileP2PNode:
                 return False, "Билет уже в кубышке"
 
             self.used_headers.add(header_hex)
+            if source_ip and source_ip != "local":
+                self.ip_round_counts[source_ip] = self.ip_round_counts.get(source_ip, 0) + 1
+
             share_hash = hashlib.sha256(dsha(header_bytes) + btc_address.encode()).hexdigest()
             if btc_height > 0:
                 acc["share_history"].append(btc_height)
                 acc["share_history"] = [h for h in acc["share_history"] if btc_height - h <= 1008]
 
-            if (btc_height - acc["first_seen_btc"]) < WARMUP_BLOCKS or len(acc["share_history"]) < MIN_SHARES_7D:
+            if btc_height > 0 and ((btc_height - acc["first_seen_btc"]) < WARMUP_BLOCKS or len(acc["share_history"]) < MIN_SHARES_7D):
                 self.save_state()
                 if broadcast:
                     broadcast_gossip(self, {"type": "share", "btc_address": btc_address, "header_hex": header_hex})
@@ -480,11 +494,15 @@ class MobileP2PNode:
             self.last_btc_hash = btc_hash
             pot_snapshot = dict(self.current_pot)
             participants = list(pot_snapshot.keys())
+
+            self.current_pot.clear()
+            self.used_headers.clear()
+            self.ip_round_counts.clear()
+
             if not self.lottery_started:
                 if len(participants) >= START_QUORUM:
                     self.lottery_started = True
                 else:
-                    self.current_pot.clear()
                     self.save_state()
                     return
             if not participants:
@@ -549,9 +567,10 @@ class MobileP2PNode:
             })
             self.round_history = self.round_history[-HISTORY_WINDOW_BLOCKS:]
             self._prune_inactive_accounts()
-            self.current_pot.clear()
             self.state_root = compute_state_root(self.accounts, self.unissued_pool, self.total_burned, self.lot_height)
             self.save_state()
+
+
 
 def broadcast_gossip(p2p_node, payload: dict):
     my_url = f"http://{get_local_ip()}:8545"
@@ -593,7 +612,17 @@ def start_mobile_p2p_server(p2p_node, port=8545):
             if c_ip and c_ip != "127.0.0.1":
                 p2p_node.add_peer(f"http://{c_ip}:8545")
 
-            if self.path == "/p2p/state":
+            if self.path == "/p2p/head":
+                with p2p_node.lock:
+                    self._send_json(200, {
+                        "consensus_version": CONSENSUS_VERSION,
+                        "lot_height": p2p_node.lot_height,
+                        "btc_height": p2p_node.last_btc_height,
+                        "state_root": p2p_node.state_root,
+                        "pot_count": len(p2p_node.current_pot),
+                        "peers": list(p2p_node.peers)[:50],
+                    })
+            elif self.path == "/p2p/state":
                 st = p2p_node.export_full_state()
                 with p2p_node.lock:
                     st["peers"] = list(p2p_node.peers)
@@ -613,6 +642,7 @@ def start_mobile_p2p_server(p2p_node, port=8545):
                 self._send_json(404, {"error": "Not found"})
 
         def do_POST(self):
+            c_ip = self.client_address[0] if self.client_address else "local"
             try:
                 length = int(self.headers.get("Content-Length", 0))
             except ValueError:
@@ -642,7 +672,7 @@ def start_mobile_p2p_server(p2p_node, port=8545):
                         addr = body.get("btc_address")
                         hdr = body.get("header_hex")
                         if isinstance(addr, str) and isinstance(hdr, str):
-                            p2p_node.submit_share(addr, hdr, broadcast=False)
+                            p2p_node.submit_share(addr, hdr, broadcast=False, source_ip=c_ip)
                 with p2p_node.lock:
                     self._send_json(200, {"ok": True, "peers": list(p2p_node.peers)})
             elif self.path == "/submit_share":
@@ -651,7 +681,7 @@ def start_mobile_p2p_server(p2p_node, port=8545):
                 if not isinstance(addr, str) or not isinstance(hdr, str):
                     self._send_json(400, {"ok": False, "message": "Некорректные поля запроса"})
                     return
-                ok, msg = p2p_node.submit_share(addr, hdr, broadcast=True)
+                ok, msg = p2p_node.submit_share(addr, hdr, broadcast=True, source_ip=c_ip)
                 self._send_json(200 if ok else 400, {"ok": ok, "message": msg})
             else:
                 self._send_json(404, {"error": "Not found"})
@@ -667,6 +697,24 @@ def start_mobile_p2p_server(p2p_node, port=8545):
 
     def _poll_peer(peer):
         try:
+            h_req = urllib.request.Request(peer + "/p2p/head", headers={"Accept-Encoding": "gzip"})
+            h_resp = urllib.request.urlopen(h_req, timeout=2.0)
+            h_raw = h_resp.read(65536)
+            if h_resp.headers.get("Content-Encoding", "").lower() == "gzip":
+                h_raw = gzip.decompress(h_raw)
+            head = json.loads(h_raw.decode("utf-8"))
+            if head.get("consensus_version", 1) != CONSENSUS_VERSION:
+                return None
+            for extra in head.get("peers", [])[:50]:
+                if isinstance(extra, str):
+                    p2p_node.add_peer(extra)
+            with p2p_node.lock:
+                same_root = (head.get("state_root") == p2p_node.state_root)
+                same_pot = (int(head.get("pot_count", 0)) <= len(p2p_node.current_pot))
+                same_h = (int(head.get("lot_height", 0)) <= p2p_node.lot_height)
+            if same_root and same_pot and same_h:
+                return peer
+
             req = urllib.request.Request(peer + "/p2p/state", headers={"Accept-Encoding": "gzip"})
             resp = urllib.request.urlopen(req, timeout=2.5)
             raw = resp.read(MAX_HTTP_BODY_BYTES + 1)
@@ -676,9 +724,6 @@ def start_mobile_p2p_server(p2p_node, port=8545):
                 raw = gzip.decompress(raw)
             st = json.loads(raw.decode("utf-8"))
             p2p_node.import_full_state(st)
-            for extra in st.get("peers", [])[:50]:
-                if isinstance(extra, str):
-                    p2p_node.add_peer(extra)
             return peer
         except Exception:
             return None
