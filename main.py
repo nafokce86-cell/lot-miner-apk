@@ -109,6 +109,7 @@ def build_hq_btc_textures():
 
 BTC_GLYPH_TEX, BTC_GLOW_TEX = build_hq_btc_textures()
 
+
 def request_ignore_battery_opt(activity, Context):
     try:
         from jnius import autoclass
@@ -244,7 +245,6 @@ class CryptoChipWidget(Widget):
         k = (dist - d1) / max(1.0, d2)
         return x1 + (x2 - x1) * k, y1 + (y2 - y1) * k
 
-
     def _step(self, dt):
         if self.paused:
             return
@@ -301,6 +301,7 @@ class CryptoChipWidget(Widget):
                     Color(0.32, 0.36, 0.42, 0.35)
                     Line(points=bus_pts, width=1.8)
                 Ellipse(pos=(bx0 - dp(3.5), btn_top_y - dp(3.5)), size=(dp(7), dp(7)))
+
             alive_pwr = []
             for pp in self.pwr_pulses:
                 pp["prog"] += dt * 1.45
@@ -377,6 +378,7 @@ class CryptoChipWidget(Widget):
             Rectangle(texture=BTC_GLOW_TEX, pos=(cx - logo_sz * 0.5, cy + dp(4) - logo_sz * 0.5), size=(logo_sz, logo_sz))
             Color(1.0, 1.0, 1.0, 1.0)
             Rectangle(texture=BTC_GLYPH_TEX, pos=(cx - logo_sz * 0.5, cy + dp(4) - logo_sz * 0.5), size=(logo_sz, logo_sz))
+
 
 class InstrumentPanel(BoxLayout):
     def __init__(self, bg=(0.065, 0.075, 0.095, 0.96), border=(0.26, 0.30, 0.38, 0.90), led=(0.96, 0.60, 0.14, 1.0), radius=8, **kwargs):
@@ -534,7 +536,6 @@ class LOTMinerApp(App):
         rack.add_widget(row3)
         screen.add_widget(rack)
 
-
         self.wallet_slot = InstrumentPanel(
             orientation="vertical", bg=(0.060, 0.070, 0.088, 0.96), border=(0.32, 0.36, 0.44, 0.90),
             led=(0.45, 0.50, 0.58, 0.8), radius=10, padding=[dp(8), dp(5)], spacing=dp(4), size_hint_y=None, height=dp(70)
@@ -588,7 +589,6 @@ class LOTMinerApp(App):
         self.log_lbl.bind(size=self.log_lbl.setter("text_size"))
         log_box.add_widget(self.log_lbl)
         screen.add_widget(log_box)
-
         screen.add_widget(Widget(size_hint_y=1.0))
 
         self.prog_bar = RoundProgress()
@@ -602,7 +602,6 @@ class LOTMinerApp(App):
         Clock.schedule_interval(self.poll_service_stats, 1.0)
         self.poll_service_stats(0)
         return root
-
 
     def _set_running_visuals(self, active: bool):
         self.running = active
@@ -729,7 +728,7 @@ class LOTMinerApp(App):
             tk_lines = []
             for t in recent_tickets:
                 w_short = str(t.get("winner", ""))[:10] + "..."
-                tk_lines.append(f"• {t.get('ticket')} | +{t.get('reward')} LOT ({w_short})")
+                tk_lines.append(f"• {t.get('ticket')} | +{t.get('reward')} BLT ({w_short})")
             tickets_txt = "\n".join(tk_lines)
         else:
             tickets_txt = "• Розыгрышей пока не зафиксировано"
@@ -822,6 +821,7 @@ class LOTMinerApp(App):
             self.send_service_cmd({"action": "stop"})
             if self.fb_engine:
                 self.fb_engine.stop_mining()
+                self.fb_engine = None
             self._set_running_visuals(False)
             self.mod_speed.val_lbl.text = "0.0 kH/s"
             self.mod_pool.val_lbl.text = "ОСТАНОВЛЕН"
@@ -839,7 +839,7 @@ class LOTMinerApp(App):
         except Exception:
             pass
         if self.fb_engine is None:
-            self.fb_engine = MinerEngine(data_dir=get_android_data_dir(), client_tag="NerdMinerV2")
+            self.fb_engine = MinerEngine(data_dir=get_android_data_dir(), client_tag="NerdMinerV2", start_p2p=False)
         self.fb_engine.start_mining(wallet, self.active_cores, thermal_mode=self.thermal_mode, preferred_pool=self.preferred_pool)
 
     def full_exit(self, _instance):
@@ -847,6 +847,7 @@ class LOTMinerApp(App):
         self.send_service_cmd({"action": "exit"})
         if self.fb_engine:
             self.fb_engine.stop_mining()
+            self.fb_engine = None
         set_android_background_mode(False)
         App.get_running_app().stop()
 
@@ -866,6 +867,9 @@ class LOTMinerApp(App):
                 return
             with open(self.stats_file, "r", encoding="utf-8") as f:
                 st = json.load(f)
+            if self.fb_engine and st.get("running") and st.get("active_pool") != "ОСТАНОВЛЕН":
+                if (time.time() - float(st.get("ts", 0))) < 4.0 and not self.fb_engine.running:
+                    self.fb_engine = None
             self.last_srv_stats = st
             srv_run = bool(st.get("running", False))
             if time.time() >= self._grace_until and srv_run != self.running:
