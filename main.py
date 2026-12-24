@@ -109,7 +109,6 @@ def build_hq_btc_textures():
 
 BTC_GLYPH_TEX, BTC_GLOW_TEX = build_hq_btc_textures()
 
-
 def request_ignore_battery_opt(activity, Context):
     try:
         from jnius import autoclass
@@ -134,7 +133,6 @@ def set_android_background_mode(enable: bool, ask_battery: bool = False):
         PythonActivity = autoclass("org.kivy.android.PythonActivity")
         activity = PythonActivity.mActivity
         Context = autoclass("android.content.Context")
-        PowerManager = autoclass("android.os.PowerManager")
         ServiceClass = autoclass("org.lotnetwork.lotminer.ServiceMinerservice")
         if enable:
             try:
@@ -144,35 +142,12 @@ def set_android_background_mode(enable: bool, ask_battery: bool = False):
                 pass
             if ask_battery:
                 request_ignore_battery_opt(activity, Context)
-            if not hasattr(set_android_background_mode, "wl"):
-                pm = activity.getSystemService(Context.POWER_SERVICE)
-                wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BLTMiner::CPUWakeLock")
-                wl.acquire()
-                set_android_background_mode.wl = wl
-            if not hasattr(set_android_background_mode, "wifi_lock"):
-                wm = activity.getApplicationContext().getSystemService(Context.WIFI_SERVICE)
-                wlock = wm.createWifiLock(3, "BLTMiner::WifiHighPerfLock")
-                wlock.acquire()
-                set_android_background_mode.wifi_lock = wlock
-            if not hasattr(set_android_background_mode, "mcast_lock"):
-                wm = activity.getApplicationContext().getSystemService(Context.WIFI_SERVICE)
-                mlock = wm.createMulticastLock("BLTMiner::P2PMulticastLock")
-                mlock.setReferenceCounted(False)
-                mlock.acquire()
-                set_android_background_mode.mcast_lock = mlock
             ServiceClass.start(activity, "")
         else:
             try:
                 ServiceClass.stop(activity)
             except Exception:
                 pass
-            for attr in ("wl", "wifi_lock", "mcast_lock"):
-                if hasattr(set_android_background_mode, attr):
-                    try:
-                        getattr(set_android_background_mode, attr).release()
-                    except Exception:
-                        pass
-                    delattr(set_android_background_mode, attr)
     except Exception:
         pass
 
@@ -338,6 +313,7 @@ class CryptoChipWidget(Widget):
                     Color(0.98, 0.64, 0.16, 0.78 if self.active else 0.32)
                     Ellipse(pos=(px - dp(2.2), py - dp(2.2)), size=(dp(4.4), dp(4.4)))
             self.pulses = alive
+
             for side in range(4):
                 for pin in range(5):
                     off = (pin - 2) * dp(21)
@@ -378,7 +354,6 @@ class CryptoChipWidget(Widget):
             Rectangle(texture=BTC_GLOW_TEX, pos=(cx - logo_sz * 0.5, cy + dp(4) - logo_sz * 0.5), size=(logo_sz, logo_sz))
             Color(1.0, 1.0, 1.0, 1.0)
             Rectangle(texture=BTC_GLYPH_TEX, pos=(cx - logo_sz * 0.5, cy + dp(4) - logo_sz * 0.5), size=(logo_sz, logo_sz))
-
 
 class InstrumentPanel(BoxLayout):
     def __init__(self, bg=(0.065, 0.075, 0.095, 0.96), border=(0.26, 0.30, 0.38, 0.90), led=(0.96, 0.60, 0.14, 1.0), radius=8, **kwargs):
@@ -480,6 +455,7 @@ class PowerSupplyButton(ButtonBehavior, InstrumentPanel):
             self.sub_lbl.color = (0.56, 0.62, 0.70, 1)
             self.state_lbl.text = "ПУСК"
             self.state_lbl.color = (0.86, 0.90, 0.96, 1)
+
 
 class LOTMinerApp(App):
     def build(self):
@@ -701,6 +677,7 @@ class LOTMinerApp(App):
             self.fb_engine.switch_next_pool()
         self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] Временный переход на резервный пул..."
 
+
     def open_p2p_popup(self, _instance):
         st = self.last_srv_stats or {}
         my_addr = f"{get_local_ip()}:8545"
@@ -801,7 +778,7 @@ class LOTMinerApp(App):
             if not (addr.startswith("1") or addr.startswith("3") or addr.startswith("bc1")) or len(addr) < 26:
                 self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] ОШИБКА: неверный формат BTC-адреса"
                 return
-            self._grace_until = time.time() + 5.0
+            self._grace_until = time.time() + 9.0
             self.save_cfg(addr, True)
             set_android_background_mode(True, ask_battery=True)
             self.send_service_cmd({
@@ -813,7 +790,7 @@ class LOTMinerApp(App):
             })
             self._set_running_visuals(True)
             self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] Питание подано ({self.active_cores} яд. | {self.thermal_mode})..."
-            Clock.schedule_once(lambda _dt: self._verify_service_alive(addr), 3.5)
+            Clock.schedule_once(lambda _dt: self._verify_service_alive(addr), 8.0)
         else:
             self._grace_until = time.time() + 4.0
             addr = self.addr_input.text.strip()
@@ -832,9 +809,10 @@ class LOTMinerApp(App):
             return
         try:
             if os.path.exists(self.stats_file):
+                mtime_age = time.time() - os.path.getmtime(self.stats_file)
                 with open(self.stats_file, "r", encoding="utf-8") as f:
                     st = json.load(f)
-                if st.get("running") and (time.time() - float(st.get("ts", 0))) < 6.0:
+                if st.get("running") and (time.time() - float(st.get("ts", 0))) < 7.0 and mtime_age < 7.0:
                     return
         except Exception:
             pass
