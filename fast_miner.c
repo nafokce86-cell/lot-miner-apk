@@ -277,31 +277,31 @@ uint32_t mine_batch(const uint8_t header76[76], uint32_t start_nonce, uint32_t c
     uint32x4_t blk2_t3 = vaddq_u32(blk2_w3, vld1q_u32(&K[12]));
 
     uint32_t i = 0;
+    uint32_t n_cur = start_nonce;
     for (; i + 2 <= count; i += 2) {
-        uint32_t n0 = start_nonce + i;
         int hit_a = 0, hit_b = 0;
         check_two_nonces(
             ms0, ms1, k0, t1_pre, t2_pre, t3_pre,
             t_base, tail_w1_su0, blk2_t2, blk2_t3,
-            n0, n0 + 1, thresh_hi64, &hit_a, &hit_b
+            n_cur, n_cur + 1, thresh_hi64, &hit_a, &hit_b
         );
         if (hit_a) {
-            *found_nonce = n0;
+            *found_nonce = n_cur;
             return i + 1;
         }
         if (hit_b) {
-            *found_nonce = n0 + 1;
+            *found_nonce = n_cur + 1;
             return i + 2;
         }
+        n_cur += 2;
     }
     if (i < count) {
-        uint32_t n = start_nonce + i;
         if (check_one_nonce(
             ms0, ms1, k0, t1_pre, t2_pre, t3_pre,
             t_base, tail_w1_su0, blk2_t2, blk2_t3,
-            n, thresh_hi64
+            n_cur, thresh_hi64
         )) {
-            *found_nonce = n;
+            *found_nonce = n_cur;
             return i + 1;
         }
     }
