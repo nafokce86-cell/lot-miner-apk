@@ -18,6 +18,8 @@ except Exception:
 
 CONSENSUS_VERSION = 3
 TEST_MODE = True
+CHECKPOINT_LOT_HEIGHT = 0
+CHECKPOINT_LOT_HASH = ""
 START_QUORUM = 1 if TEST_MODE else 100
 WARMUP_BLOCKS = 0 if TEST_MODE else 288
 MIN_SHARES_7D = 1 if TEST_MODE else 144
@@ -25,6 +27,7 @@ COOLDOWN_BLOCKS = 3
 TOP_WINNER_COOLDOWN_BLOCKS = 4
 MAX_LUCK_MULTIPLIER = 3.0
 HISTORY_WINDOW_BLOCKS = 144
+FULL_HEADER_HISTORY_BLOCKS = 8
 DECIMALS = 10**18
 MAX_SUPPLY = 21_000_000 * DECIMALS
 LOT_TICKET_TARGET = 0x00000FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF
@@ -43,13 +46,10 @@ DEFAULT_MQTT_BROKERS = [
     ("broker.emqx.io", 1883),
     ("test.mosquitto.org", 1883),
     ("mqtt.eclipseprojects.io", 1883),
-    ("https://mqttdashboard.com", 1883),
-    ("https://mqtthq.com", 1883),
     ("mqtt.fluux.io", 1883),
     ("broker.flespi.io", 1883),
     ("mqtt.dioty.co", 1883),
     ("broker.thingsboard.cloud", 1883),
-    ("https://bevywise.com", 1883),
     ("broker.shiftr.io", 1883),
 ]
 
@@ -167,7 +167,7 @@ class MobileP2PNode:
     def health_check_relays(self):
         with self.lock:
             candidates = list(self.relays.keys())
-        if len(candidates) < 12:
+        if len(candidates) < 9:
             for host, port in DEFAULT_MQTT_BROKERS:
                 ep = self._clean_broker_addr(f"{host}:{port}")
                 if ep and ep not in candidates:
@@ -199,7 +199,7 @@ class MobileP2PNode:
                     self.relays[ep] = cur
                 else:
                     new_h = int(cur["health"]) - 25
-                    if new_h <= 0 and len(self.relays) > 12:
+                    if new_h <= 0 and len(self.relays) > 9:
                         self.relays.pop(ep, None)
                     else:
                         cur["health"] = max(0, new_h)
@@ -272,7 +272,6 @@ class MobileP2PNode:
                 return True
         return False
 
-
     def _prune_inactive_accounts(self):
         if len(self.accounts) <= 500 or self.last_btc_height <= 0:
             return
@@ -289,6 +288,19 @@ class MobileP2PNode:
                 to_del.append(addr)
         for addr in to_del[:500]:
             del self.accounts[addr]
+
+    def _compact_round_history(self):
+        if len(self.round_history) <= FULL_HEADER_HISTORY_BLOCKS:
+            return
+        cutoff_idx = len(self.round_history) - FULL_HEADER_HISTORY_BLOCKS
+        for i in range(cutoff_idx):
+            pot = self.round_history[i].get("pot")
+            if isinstance(pot, dict):
+                for addr, item in list(pot.items()):
+                    if isinstance(item, dict):
+                        sh = str(item.get("share_hash", "")).lower()
+                        if HEX64_RE.match(sh):
+                            pot[addr] = sh
 
     def _verify_round_record(self, rec: dict) -> bool:
         try:
@@ -335,6 +347,23 @@ class MobileP2PNode:
         if isinstance(item, dict):
             return str(item.get("share_hash", "")).lower()
         return str(item).lower()
+
+    def _verify_btc_tip_online(self, btc_h: int, btc_hash: str) -> bool:
+        if btc_h <= 0 or not HEX64_RE.match(btc_hash):
+            return False
+        endpoints = [
+            f"https://mempool.space{btc_h}",
+            f"https://blockstream.info{btc_h}",
+        ]
+        for url in endpoints:
+            try:
+                real_hash = urllib.request.urlopen(url, timeout=4).read().decode().strip().lower()
+                if HEX64_RE.match(real_hash):
+                    return real_hash == btc_hash
+            except Exception:
+                continue
+        return False
+
 
     def verify_state_integrity(self, data: dict) -> bool:
         try:
@@ -387,6 +416,14 @@ class MobileP2PNode:
                     return False
                 if idx > 0 and str(rec.get("prev_lot_hash", "")).lower() != str(hist[idx - 1].get("lot_hash", "")).lower():
                     return False
+            if CHECKPOINT_LOT_HEIGHT > 0 and CHECKPOINT_LOT_HASH and lot_h >= CHECKPOINT_LOT_HEIGHT:
+                cp_ok = any(
+                    int(r.get("lot_height", -1)) == CHECKPOINT_LOT_HEIGHT
+                    and str(r.get("lot_hash", "")).lower() == CHECKPOINT_LOT_HASH.lower()
+                    for r in hist
+                )
+                if not cp_ok and not (lot_h == CHECKPOINT_LOT_HEIGHT and lot_hash == CHECKPOINT_LOT_HASH.lower()):
+                    return False
             if hist and lot_h > 0:
                 if str(hist[-1].get("lot_hash", "")).lower() != lot_hash:
                     return False
@@ -397,6 +434,7 @@ class MobileP2PNode:
 
     def export_full_state(self) -> dict:
         with self.lock:
+            self._compact_round_history()
             self.state_root = compute_state_root(self.accounts, self.unissued_pool, self.total_burned, self.lot_height)
             return {
                 "consensus_version": CONSENSUS_VERSION,
@@ -424,12 +462,19 @@ class MobileP2PNode:
         if not self.verify_state_integrity(data):
             return False
         with self.lock:
+            is_cold_start = (self.lot_height == 0)
             remote_h = int(data.get("lot_height", 0))
             remote_btc = int(data.get("last_btc_height", 0))
+            remote_btc_hash = str(data.get("last_btc_hash", "")).lower()
             remote_lot_hash = str(data.get("last_lot_hash", "")).lower()
             remote_unissued = int(data["unissued_pool"])
             remote_burned = int(data["total_burned"])
 
+        if is_cold_start and remote_h > 0 and remote_btc > 0 and remote_btc_hash:
+            if not self._verify_btc_tip_online(remote_btc, remote_btc_hash):
+                return False
+
+        with self.lock:
             if remote_h < self.lot_height:
                 return False
             if remote_h == self.lot_height and self.lot_height > 0:
@@ -471,12 +516,13 @@ class MobileP2PNode:
                 self.total_burned = remote_burned
                 self.lot_height = remote_h
                 self.last_btc_height = remote_btc
-                self.last_btc_hash = str(data.get("last_btc_hash", "")).lower()
+                self.last_btc_hash = remote_btc_hash
                 self.last_lot_hash = remote_lot_hash
                 self.lottery_started = bool(data.get("lottery_started", False))
                 self.accounts = data["accounts"]
                 self.current_pot = data["current_pot"]
                 self.round_history = data.get("round_history", [])[-HISTORY_WINDOW_BLOCKS:]
+                self._compact_round_history()
                 self.recent_tickets = data.get("recent_tickets", [])[:30]
                 self.recent_shares = data.get("recent_shares", [])[:20]
                 self.used_headers = set(
@@ -531,8 +577,6 @@ class MobileP2PNode:
                 self.recent_shares = data.get("recent_shares", [])
                 self.used_headers = set(data.get("used_headers", []))
                 self.state_root = compute_state_root(self.accounts, self.unissued_pool, self.total_burned, self.lot_height)
-
-
 
     def get_account(self, btc_address: str, current_btc_height: int) -> dict:
         if btc_address not in self.accounts:
@@ -701,6 +745,7 @@ class MobileP2PNode:
                 "pot": pot_snapshot,
             })
             self.round_history = self.round_history[-HISTORY_WINDOW_BLOCKS:]
+            self._compact_round_history()
             self._prune_inactive_accounts()
             self.state_root = compute_state_root(self.accounts, self.unissued_pool, self.total_burned, self.lot_height)
             self.save_state()
@@ -725,8 +770,6 @@ def broadcast_gossip(p2p_node, payload: dict):
     payload["consensus_version"] = CONSENSUS_VERSION
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
-    _mqtt_publish_msg(p2p_node, MQTT_TOPIC_BUS, dict(payload))
-
     def _send_one(peer):
         try:
             req = urllib.request.Request(peer + "/p2p/gossip", data=data, headers={"Content-Type": "application/json"})
@@ -735,6 +778,7 @@ def broadcast_gossip(p2p_node, payload: dict):
             pass
 
     def _send():
+        _mqtt_publish_msg(p2p_node, MQTT_TOPIC_BUS, dict(payload))
         with p2p_node.lock:
             targets = list(p2p_node.active_peers) if p2p_node.active_peers else [p for p in p2p_node.peers if p != my_url]
         with ThreadPoolExecutor(max_workers=10) as pool:
