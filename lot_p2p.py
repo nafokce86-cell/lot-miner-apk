@@ -16,20 +16,19 @@ try:
 except Exception:
     mqtt = None
 
-CONSENSUS_VERSION = 3
+CONSENSUS_VERSION = 4
 TEST_MODE = True
 CHECKPOINT_LOT_HEIGHT = 0
 CHECKPOINT_LOT_HASH = ""
 START_QUORUM = 1 if TEST_MODE else 100
-WARMUP_BLOCKS = 0 if TEST_MODE else 288
-MIN_SHARES_7D = 1 if TEST_MODE else 144
-COOLDOWN_BLOCKS = 3
-TOP_WINNER_COOLDOWN_BLOCKS = 4
 MAX_LUCK_MULTIPLIER = 3.0
 HISTORY_WINDOW_BLOCKS = 144
 FULL_HEADER_HISTORY_BLOCKS = 8
 DECIMALS = 10**18
 MAX_SUPPLY = 21_000_000 * DECIMALS
+BASE_MIN_POT = 5 * DECIMALS
+BASE_STEP_PER_USER = DECIMALS // 2
+BASE_MAX_POT = 50 * DECIMALS
 LOT_TICKET_TARGET = 0x00000FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF
 UDP_BEACON_PORT = 8546
 MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024
@@ -38,8 +37,8 @@ HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 PEER_RE = re.compile(r"^https?://[a-zA-Z0-9.-]+:\d{1,5}$")
 BROKER_RE = re.compile(r"^[a-zA-Z0-9.-]+:\d{1,5}$")
 
-MQTT_TOPIC_BUS = "blt_network_v3/global_bus"
-MQTT_TOPIC_SYNC = "blt_network_v3/state_sync"
+MQTT_TOPIC_BUS = "blt_network_v4/global_bus"
+MQTT_TOPIC_SYNC = "blt_network_v4/state_sync"
 
 DEFAULT_MQTT_BROKERS = [
     ("https://hivemq.com", 1883),
@@ -70,12 +69,12 @@ def get_local_ip():
     except Exception:
         return "127.0.0.1"
 
-def compute_state_root(accounts: dict, unissued_pool: int, total_burned: int, blt_height: int) -> str:
+def compute_state_root(accounts: dict, unissued_pool: int, round_fees: int, blt_height: int) -> str:
     h = hashlib.sha256()
-    h.update(f"BLT_ROOT:{blt_height}:{unissued_pool}:{total_burned}".encode("utf-8"))
+    h.update(f"BLT_ROOT_V4:{blt_height}:{unissued_pool}:{round_fees}".encode("utf-8"))
     for addr in sorted(accounts.keys()):
         info = accounts[addr]
-        line = f"|{addr}:{info.get('balance', '0')}:{info.get('nonce', 0)}:{info.get('luck_multiplier', 1.0)}:{info.get('cooldown_until_btc', 0)}"
+        line = f"|{addr}:{info.get('balance', '0')}:{info.get('nonce', 0)}:{info.get('luck_multiplier', 1.0)}"
         h.update(line.encode("utf-8"))
     return h.hexdigest()
 
@@ -88,6 +87,7 @@ class MobileP2PNode:
         self.peers_file = os.path.join(data_dir, "blt_peers_android.json")
         self.relays_file = os.path.join(data_dir, "blt_relays_android.json")
         self.unissued_pool = MAX_SUPPLY
+        self.round_fees = 0
         self.total_burned = 0
         self.lot_height = 0
         self.last_btc_height = 0
@@ -282,8 +282,7 @@ class MobileP2PNode:
                 continue
             if int(info.get("balance", "0")) > 0:
                 continue
-            hist = info.get("share_history", [])
-            last_act = max(hist) if hist else int(info.get("first_seen_btc", 0))
+            last_act = int(info.get("last_seen_btc", info.get("first_seen_btc", 0)))
             if last_act < cutoff:
                 to_del.append(addr)
         for addr in to_del[:500]:
@@ -370,10 +369,11 @@ class MobileP2PNode:
             if not isinstance(data, dict):
                 return False
             unissued = int(data["unissued_pool"])
-            burned = int(data["total_burned"])
+            round_fees = int(data.get("round_fees", 0))
+            burned = int(data.get("total_burned", 0))
             lot_h = int(data.get("lot_height", 0))
             btc_h = int(data.get("last_btc_height", 0))
-            if unissued < 0 or burned < 0 or unissued > MAX_SUPPLY or lot_h < 0 or btc_h < 0:
+            if unissued < 0 or round_fees < 0 or burned < 0 or unissued > MAX_SUPPLY or lot_h < 0 or btc_h < 0:
                 return False
             lot_hash = str(data.get("last_lot_hash", "")).lower()
             if lot_h > 0 and not HEX64_RE.match(lot_hash):
@@ -395,9 +395,9 @@ class MobileP2PNode:
                 if bal < 0 or luck < 0.0001 or luck > MAX_LUCK_MULTIPLIER:
                     return False
                 total_acc += bal
-            if total_acc + unissued + burned != MAX_SUPPLY:
+            if total_acc + unissued + round_fees + burned != MAX_SUPPLY:
                 return False
-            exp_root = compute_state_root(accs, unissued, burned, lot_h)
+            exp_root = compute_state_root(accs, unissued, round_fees, lot_h)
             rem_root = str(data.get("state_root", "")).lower()
             if rem_root and rem_root != exp_root:
                 return False
@@ -435,10 +435,11 @@ class MobileP2PNode:
     def export_full_state(self) -> dict:
         with self.lock:
             self._compact_round_history()
-            self.state_root = compute_state_root(self.accounts, self.unissued_pool, self.total_burned, self.lot_height)
+            self.state_root = compute_state_root(self.accounts, self.unissued_pool, self.round_fees, self.lot_height)
             return {
                 "consensus_version": CONSENSUS_VERSION,
                 "unissued_pool": str(self.unissued_pool),
+                "round_fees": str(self.round_fees),
                 "total_burned": str(self.total_burned),
                 "lot_height": self.lot_height,
                 "last_btc_height": self.last_btc_height,
@@ -468,7 +469,8 @@ class MobileP2PNode:
             remote_btc_hash = str(data.get("last_btc_hash", "")).lower()
             remote_lot_hash = str(data.get("last_lot_hash", "")).lower()
             remote_unissued = int(data["unissued_pool"])
-            remote_burned = int(data["total_burned"])
+            remote_fees = int(data.get("round_fees", 0))
+            remote_burned = int(data.get("total_burned", 0))
 
         if is_cold_start and remote_h > 0 and remote_btc > 0 and remote_btc_hash:
             if not self._verify_btc_tip_online(remote_btc, remote_btc_hash):
@@ -505,7 +507,7 @@ class MobileP2PNode:
             better_chain = remote_h > self.lot_height
             same_chain_more_pot = (
                 remote_h == self.lot_height
-                and len(data.get("current_pot", {})) > len(self.current_pot)
+                and (len(data.get("current_pot", {})) > len(self.current_pot) or remote_fees > self.round_fees)
             )
             newer_btc_tip = (
                 remote_h == self.lot_height
@@ -513,6 +515,7 @@ class MobileP2PNode:
             )
             if better_chain or same_chain_more_pot or newer_btc_tip:
                 self.unissued_pool = remote_unissued
+                self.round_fees = remote_fees
                 self.total_burned = remote_burned
                 self.lot_height = remote_h
                 self.last_btc_height = remote_btc
@@ -531,10 +534,11 @@ class MobileP2PNode:
                 )
                 if better_chain:
                     self.ip_round_counts.clear()
-                self.state_root = compute_state_root(self.accounts, self.unissued_pool, self.total_burned, self.lot_height)
+                self.state_root = compute_state_root(self.accounts, self.unissued_pool, self.round_fees, self.lot_height)
                 self.save_state()
                 return True
         return False
+
 
     def save_state(self):
         with self.lock:
@@ -564,7 +568,8 @@ class MobileP2PNode:
                     data = None
             if data and self.verify_state_integrity(data):
                 self.unissued_pool = int(data["unissued_pool"])
-                self.total_burned = int(data["total_burned"])
+                self.round_fees = int(data.get("round_fees", 0))
+                self.total_burned = int(data.get("total_burned", 0))
                 self.lot_height = data["lot_height"]
                 self.last_btc_height = data["last_btc_height"]
                 self.last_btc_hash = data["last_btc_hash"]
@@ -576,7 +581,7 @@ class MobileP2PNode:
                 self.recent_tickets = data.get("recent_tickets", [])
                 self.recent_shares = data.get("recent_shares", [])
                 self.used_headers = set(data.get("used_headers", []))
-                self.state_root = compute_state_root(self.accounts, self.unissued_pool, self.total_burned, self.lot_height)
+                self.state_root = compute_state_root(self.accounts, self.unissued_pool, self.round_fees, self.lot_height)
 
     def get_account(self, btc_address: str, current_btc_height: int) -> dict:
         if btc_address not in self.accounts:
@@ -584,10 +589,8 @@ class MobileP2PNode:
                 "balance": "0",
                 "nonce": 0,
                 "first_seen_btc": current_btc_height,
-                "share_history": [],
+                "last_seen_btc": current_btc_height,
                 "luck_multiplier": 1.0,
-                "cooldown_until_btc": 0,
-                "has_received_lot": False,
             }
         return self.accounts[btc_address]
 
@@ -606,6 +609,8 @@ class MobileP2PNode:
                 continue
         with self.lock:
             return self.last_btc_height, self.last_btc_hash
+
+
 
     def submit_share(self, btc_address: str, header_hex: str, broadcast: bool = True, source_ip: str = "local") -> tuple[bool, str]:
         btc_address = str(btc_address).strip()
@@ -637,27 +642,18 @@ class MobileP2PNode:
             if header_hex in self.used_headers:
                 return False, "Эта шара уже использована"
             acc = self.get_account(btc_address, btc_height)
-            if btc_height > 0 and btc_height < acc["cooldown_until_btc"]:
-                return False, f"Отдых (осталось блоков BTC: {acc['cooldown_until_btc'] - btc_height})"
             if btc_address in self.current_pot:
                 return False, "Билет уже в кубышке"
 
             self.used_headers.add(header_hex)
             if source_ip and source_ip not in ("local", "mqtt"):
                 self.ip_round_counts[source_ip] = self.ip_round_counts.get(source_ip, 0) + 1
+            if btc_height > 0:
+                acc["last_seen_btc"] = btc_height
 
             share_hash = hashlib.sha256(dsha(header_bytes) + btc_address.encode()).hexdigest()
-            if btc_height > 0:
-                acc["share_history"].append(btc_height)
-                acc["share_history"] = [h for h in acc["share_history"] if btc_height - h <= 1008]
-
-            if btc_height > 0 and ((btc_height - acc["first_seen_btc"]) < WARMUP_BLOCKS or len(acc["share_history"]) < MIN_SHARES_7D):
-                self.save_state()
-                if broadcast:
-                    broadcast_gossip(self, {"type": "share", "btc_address": btc_address, "header_hex": header_hex})
-                return True, "Шара учтена в стаж"
-
             self.current_pot[btc_address] = {"share_hash": share_hash, "header": header_hex}
+            self.state_root = compute_state_root(self.accounts, self.unissued_pool, self.round_fees, self.lot_height)
             self.save_state()
             if broadcast:
                 broadcast_gossip(self, {"type": "share", "btc_address": btc_address, "header_hex": header_hex})
@@ -688,17 +684,21 @@ class MobileP2PNode:
                 self.save_state()
                 return
 
-            raw_tickets = max(2, len(participants) // 20)
-            if self.lot_height < 210_000:
-                raw_tickets = min(100, raw_tickets)
-            tickets_count = min(len(participants), raw_tickets)
+            epoch = min(8, self.lot_height // 210_000)
+            mult = 1 << epoch
+            epoch_min = BASE_MIN_POT * mult
+            epoch_step = BASE_STEP_PER_USER * mult
+            epoch_max = BASE_MAX_POT * mult
 
-            epoch = self.lot_height // 210_000
-            epoch_lot = 5 * (2 ** epoch) if epoch <= 3 else max(1, 40 // (2 ** (epoch - 3)))
-            base_reward = min(epoch_lot * DECIMALS, self.unissued_pool)
-            step = (2 * base_reward) // (tickets_count * (tickets_count + 1))
-            rewards = [step * (i + 1) for i in range(tickets_count)]
-            rewards[-1] += base_reward - sum(rewards)
+            raw_emission = min(epoch_max, epoch_min + len(participants) * epoch_step)
+            actual_emission = min(raw_emission, self.unissued_pool)
+            self.unissued_pool -= actual_emission
+
+            total_prize = actual_emission + self.round_fees
+            self.round_fees = 0
+
+            tickets_count = max(1, min(50, len(participants) // 10))
+            tickets_count = min(len(participants), tickets_count)
 
             scored = []
             for addr in participants:
@@ -708,28 +708,26 @@ class MobileP2PNode:
             scored.sort(key=lambda x: x[0])
 
             winners = {}
-            for idx in range(tickets_count):
-                _, w_addr = scored[idx]
-                tier = tickets_count - idx
-                rew = rewards[tier - 1]
-                seed = hashlib.sha256(f"{btc_hash}:{tier}".encode()).hexdigest()[:4].upper()
-                t_name = f"BLT-{btc_height}-T{tier:02d}-{seed}"
-                winners[w_addr] = (t_name, rew, idx == 0)
-                self.recent_tickets.insert(0, {
-                    "lot_block": self.lot_height, "btc_block": btc_height,
-                    "ticket": t_name, "winner": w_addr, "reward": round(rew / DECIMALS, 4)
-                })
+            if total_prize > 0:
+                per_winner = total_prize // tickets_count
+                rem = total_prize - (per_winner * tickets_count)
+                for idx in range(tickets_count):
+                    _, w_addr = scored[idx]
+                    rew = per_winner + (rem if idx == 0 else 0)
+                    seed = hashlib.sha256(f"{btc_hash}:{idx + 1}".encode()).hexdigest()[:4].upper()
+                    t_name = f"BLT-{btc_height}-W{idx + 1:02d}-{seed}"
+                    winners[w_addr] = (t_name, rew)
+                    self.recent_tickets.insert(0, {
+                        "lot_block": self.lot_height, "btc_block": btc_height,
+                        "ticket": t_name, "winner": w_addr, "reward": round(rew / DECIMALS, 4)
+                    })
 
             for addr in participants:
                 acc = self.accounts[addr]
                 if addr in winners:
-                    _, rew, is_top = winners[addr]
-                    cd = TOP_WINNER_COOLDOWN_BLOCKS if is_top else COOLDOWN_BLOCKS
+                    _, rew = winners[addr]
                     acc["balance"] = str(int(acc["balance"]) + rew)
-                    self.unissued_pool -= rew
-                    acc["has_received_lot"] = True
                     acc["luck_multiplier"] = max(0.0001, round(acc["luck_multiplier"] * 0.5, 4))
-                    acc["cooldown_until_btc"] = btc_height + cd
                 else:
                     acc["luck_multiplier"] = min(MAX_LUCK_MULTIPLIER, round(acc["luck_multiplier"] + 0.15, 4))
 
@@ -747,7 +745,7 @@ class MobileP2PNode:
             self.round_history = self.round_history[-HISTORY_WINDOW_BLOCKS:]
             self._compact_round_history()
             self._prune_inactive_accounts()
-            self.state_root = compute_state_root(self.accounts, self.unissued_pool, self.total_burned, self.lot_height)
+            self.state_root = compute_state_root(self.accounts, self.unissued_pool, self.round_fees, self.lot_height)
             self.save_state()
 
 def _mqtt_publish_msg(p2p_node, topic: str, payload: dict):
@@ -929,6 +927,7 @@ def _mqtt_supervisor_loop(p2p_node):
                 "relays": rel_sample,
             })
         time.sleep(10)
+
 
 def start_mobile_p2p_server(p2p_node, port=8545):
     class MobileP2PHandler(BaseHTTPRequestHandler):
