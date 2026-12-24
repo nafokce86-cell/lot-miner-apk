@@ -107,6 +107,7 @@ def load_c_miner():
     except Exception:
         return None
 
+
 def swap32_hex(h: str) -> bytes:
     b = bytes.fromhex(h)
     return b"".join(b[i:i + 4][::-1] for i in range(0, len(b), 4))
@@ -156,7 +157,6 @@ class MinerEngine:
         self.bat_plugged = True
         self.thermal_state = "OK"
 
-
         self.tickets_sent = 0
         self.shares_found = 0
         self.pool_shares_sent = 0
@@ -174,6 +174,7 @@ class MinerEngine:
         self.hash_lock = threading.Lock()
         self.sock_lock = threading.Lock()
         self.current_job = None
+        self.valid_job_ids = set()
         self.job_version = 0
         self.pool_difficulty = 1.0
         self.pool_target = diff_to_target(1.0)
@@ -238,7 +239,6 @@ class MinerEngine:
         self.effective_cores = target
         self.thermal_state = state
 
-
     def set_thermal_mode(self, mode: str):
         self.thermal_mode = "FARM" if str(mode).upper() == "FARM" else "ECO"
         self.update_thermal_guard()
@@ -262,6 +262,7 @@ class MinerEngine:
                 self.subscribed = False
                 self.authorized = False
                 self.current_job = None
+                self.valid_job_ids.clear()
                 with self.sock_lock:
                     if self.pool_sock:
                         try:
@@ -280,6 +281,7 @@ class MinerEngine:
         self.subscribed = False
         self.authorized = False
         self.current_job = None
+        self.valid_job_ids.clear()
         with self.sock_lock:
             if self.pool_sock:
                 try:
@@ -353,7 +355,6 @@ class MinerEngine:
         except Exception:
             pass
 
-
     def _rank_pools_by_latency(self):
         scored = []
         for idx, (host, port) in enumerate(POOLS):
@@ -394,6 +395,7 @@ class MinerEngine:
         self.subscribed = False
         self.authorized = False
         self.current_job = None
+        self.valid_job_ids.clear()
         self.active_pool = "ЗАМЕР ПИНГА..."
         self.log_text = f"Поиск пула ({cores} яд. | {self.thermal_mode})..."
         self.save_stats()
@@ -410,6 +412,7 @@ class MinerEngine:
         self.subscribed = False
         self.authorized = False
         self.current_job = None
+        self.valid_job_ids.clear()
         self.current_khs = 0.0
         self.prog = 0.0
         self.ticket_ready = False
@@ -472,13 +475,14 @@ class MinerEngine:
             return False
         host, port = self.pools[pref_idx]
         try:
-            s = socket.create_connection((host, port), timeout=2.0)
+            s = socket.create_connection((host, port), timeout=2.5)
+            s.settimeout(2.5)
+            s.sendall(b'{"id":1,"method":"mining.subscribe","params":["BLTProbe"]}\n')
+            data = s.recv(512)
             s.close()
-            return True
+            return b'"result"' in data
         except Exception:
             return False
-
-
 
     def pool_reader_loop(self):
         t0 = time.time()
@@ -503,6 +507,7 @@ class MinerEngine:
             self.subscribed = False
             self.authorized = False
             self.current_job = None
+            self.valid_job_ids.clear()
             self.en1 = ""
             self.en2_size = 4
             self.version_rolling_mask = 0
@@ -629,11 +634,15 @@ class MinerEngine:
                         params = msg.get("params", [])
                         if isinstance(params, list) and len(params) >= 9:
                             clean_jobs = bool(params[8])
-                            self.current_job = params
-                            self.job_version += 1
                             if clean_jobs:
+                                self.valid_job_ids.clear()
                                 with self.sock_lock:
                                     self.pending_submits.clear()
+                            self.valid_job_ids.add(params[0])
+                            if len(self.valid_job_ids) > 12:
+                                self.valid_job_ids = set(list(self.valid_job_ids)[-6:])
+                            self.current_job = params
+                            self.job_version += 1
                             if self.current_job[1] != self.last_ticket_prevhash and self.thermal_state == "OK":
                                 ab_tag = " +AsicBoost" if self.version_rolling_mask else ""
                                 self.log_text = f"[{pool_endpoint}] Задание BTC ({eng}{ab_tag})"
@@ -693,6 +702,7 @@ class MinerEngine:
             self.subscribed = False
             self.authorized = False
             self.current_job = None
+            self.valid_job_ids.clear()
             with self.sock_lock:
                 if self.pool_sock:
                     try:
@@ -713,22 +723,20 @@ class MinerEngine:
         is_pool_share = h_int <= self.pool_target
         is_lot_ticket = h_int <= LOT_TICKET_TARGET
 
-        if (is_pool_share or is_btc_block) and self.authorized:
-            cur_job = self.current_job
-            if cur_job and cur_job[0] == job_id:
-                n_hex = f"{win_nonce:08x}"
-                with self.sock_lock:
-                    self.submit_seq += 1
-                    sub_id = self.submit_seq
-                    self.pending_submits[sub_id] = (job_id, share_diff)
-                submit_params = [self.worker_name, job_id, en2, ntime, n_hex]
-                if ver_bits_hex is not None:
-                    submit_params.append(ver_bits_hex)
-                self._send_pool_json({
-                    "id": sub_id,
-                    "method": "mining.submit",
-                    "params": submit_params
-                })
+        if (is_pool_share or is_btc_block) and self.authorized and (job_id in self.valid_job_ids):
+            n_hex = f"{win_nonce:08x}"
+            with self.sock_lock:
+                self.submit_seq += 1
+                sub_id = self.submit_seq
+                self.pending_submits[sub_id] = (job_id, share_diff)
+            submit_params = [self.worker_name, job_id, en2, ntime, n_hex]
+            if ver_bits_hex is not None:
+                submit_params.append(ver_bits_hex)
+            self._send_pool_json({
+                "id": sub_id,
+                "method": "mining.submit",
+                "params": submit_params
+            })
 
         send_ticket = False
         is_new_record = False
@@ -751,15 +759,17 @@ class MinerEngine:
             self.save_stats()
 
         if send_ticket:
-            ok, ans = self.p2p.submit_share(self.wallet, header.hex(), broadcast=True)
-            with self.hash_lock:
-                if ok:
-                    self.tickets_sent += 1
-                if not is_btc_block and not is_new_record:
-                    self.log_text = f"Чип подписал билет ({ans})"
-                self.prog = 1.0
-                self.ticket_ready = True
-            self.save_stats()
+            def _bg_ticket_submit():
+                ok, ans = self.p2p.submit_share(self.wallet, header.hex(), broadcast=True)
+                with self.hash_lock:
+                    if ok:
+                        self.tickets_sent += 1
+                    if not is_btc_block and not is_new_record:
+                        self.log_text = f"Чип подписал билет ({ans})"
+                    self.prog = 1.0
+                    self.ticket_ready = True
+                self.save_stats()
+            threading.Thread(target=_bg_ticket_submit, daemon=True).start()
 
     def _build_work_prefix(self, job, tid, ver_roll_step=0):
         job_id, prevhash, cb1, cb2, branches, ver, nbits, ntime, _ = job
