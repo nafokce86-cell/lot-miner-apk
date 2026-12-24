@@ -457,7 +457,6 @@ class PowerSupplyButton(ButtonBehavior, InstrumentPanel):
             self.state_lbl.text = "ПУСК"
             self.state_lbl.color = (0.86, 0.90, 0.96, 1)
 
-
 class LOTMinerApp(App):
     def build(self):
         self.title = "Bitcoin Lucky Terminal"
@@ -824,9 +823,13 @@ class LOTMinerApp(App):
                     return
         except Exception:
             pass
-        if self.fb_engine is None:
-            self.fb_engine = MinerEngine(data_dir=get_android_data_dir(), client_tag="NerdMinerV2", start_p2p=False)
-        self.fb_engine.start_mining(wallet, self.active_cores, thermal_mode=self.thermal_mode, preferred_pool=self.preferred_pool)
+        try:
+            if self.fb_engine is None:
+                self.fb_engine = MinerEngine(data_dir=get_android_data_dir(), client_tag="NerdMinerV2", start_p2p=False)
+            self.fb_engine.start_mining(wallet, self.active_cores, thermal_mode=self.thermal_mode, preferred_pool=self.preferred_pool)
+            self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] Встроенный движок запущен ({self.active_cores} яд.)"
+        except Exception as e:
+            self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] ОШИБКА ДВИЖКА: {e}"
 
     def full_exit(self, _instance):
         self.save_cfg(self.addr_input.text.strip(), False)
@@ -849,15 +852,25 @@ class LOTMinerApp(App):
 
     def poll_service_stats(self, _dt):
         try:
-            if not os.path.exists(self.stats_file):
-                return
-            with open(self.stats_file, "r", encoding="utf-8") as f:
-                st = json.load(f)
-            if self.fb_engine and st.get("running") and st.get("active_pool") != "ОСТАНОВЛЕН":
-                if (time.time() - float(st.get("ts", 0))) < 4.0 and not self.fb_engine.running:
+            st = None
+            srv_fresh = False
+            if os.path.exists(self.stats_file):
+                mtime_age = time.time() - os.path.getmtime(self.stats_file)
+                with open(self.stats_file, "r", encoding="utf-8") as f:
+                    st = json.load(f)
+                if (time.time() - float(st.get("ts", 0))) < 6.0 and mtime_age < 6.0:
+                    srv_fresh = True
+            if self.fb_engine and self.fb_engine.running:
+                if srv_fresh and st and st.get("running") and st.get("active_pool") != "ОСТАНОВЛЕН":
+                    self.fb_engine.stop_mining()
                     self.fb_engine = None
+                else:
+                    st = self.fb_engine.get_stats()
+                    srv_fresh = True
+            if not st:
+                return
             self.last_srv_stats = st
-            srv_run = bool(st.get("running", False))
+            srv_run = bool(st.get("running", False)) and srv_fresh
             if time.time() >= self._grace_until and srv_run != self.running:
                 self._set_running_visuals(srv_run)
                 if srv_run and st.get("wallet") and not self.addr_input.text.strip():
@@ -900,8 +913,8 @@ class LOTMinerApp(App):
             t_tag = f" [{bat_t}°C]" if bat_t > 0 else ""
             if log_msg:
                 self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}]{t_tag} {log_msg}"
-        except Exception:
-            pass
+        except Exception as e:
+            self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] UI ERR: {e}"
 
     def on_pause(self):
         self.chip_widget.paused = True
