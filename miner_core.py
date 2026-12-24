@@ -3,13 +3,22 @@ import hashlib
 import json
 import os
 import random
+import re
 import socket
 import struct
 import threading
 import time
-from lot_p2p import MobileP2PNode, start_mobile_p2p_server
 
-POOLS = [
+from lot_p2p import (
+    DECIMALS,
+    LOT_TICKET_TARGET,
+    MobileP2PNode,
+    dsha,
+    start_mobile_p2p_server,
+    stratum_prevhash_to_btc_hash,
+)
+
+SOLO_POOLS = [
     ("pool.nerdminers.org", 3333),
     ("public-pool.io", 3333),
     ("eusolo.ckpool.org", 3333),
@@ -17,872 +26,723 @@ POOLS = [
     ("stratum.sololuck.io", 3335),
 ]
 
-DIFF1_TARGET = 0x00000000FFFF0000000000000000000000000000000000000000000000000000
-LOT_TICKET_TARGET = 0x00000FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF
-dsha = lambda b: hashlib.sha256(hashlib.sha256(b).digest()).digest()
+BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
 
 def get_android_data_dir() -> str:
     try:
         from jnius import autoclass
-        try:
-            PythonService = autoclass("org.kivy.android.PythonService")
-            if PythonService.mService:
-                path = PythonService.mService.getFilesDir().getAbsolutePath()
-                os.makedirs(path, exist_ok=True)
-                return path
-        except Exception:
-            pass
         PythonActivity = autoclass("org.kivy.android.PythonActivity")
-        if PythonActivity.mActivity:
-            path = PythonActivity.mActivity.getFilesDir().getAbsolutePath()
-            os.makedirs(path, exist_ok=True)
-            return path
+        activity = PythonActivity.mActivity
+        if activity:
+            ext_dir = activity.getExternalFilesDir(None)
+            if ext_dir:
+                p = ext_dir.getAbsolutePath()
+                if p and os.path.isdir(p):
+                    return p
+            int_dir = activity.getFilesDir()
+            if int_dir:
+                p = int_dir.getAbsolutePath()
+                if p and os.path.isdir(p):
+                    return p
     except Exception:
         pass
-    base = os.path.abspath(".")
-    os.makedirs(base, exist_ok=True)
-    return base
-
-def get_battery_telemetry():
     try:
         from jnius import autoclass
-        ctx = None
-        try:
-            PythonService = autoclass("org.kivy.android.PythonService")
-            if PythonService.mService:
-                ctx = PythonService.mService.getApplicationContext()
-        except Exception:
-            pass
-        if ctx is None:
-            PythonActivity = autoclass("org.kivy.android.PythonActivity")
-            if PythonActivity.mActivity:
-                ctx = PythonActivity.mActivity.getApplicationContext()
-        if ctx is None:
-            return 0.0, 100, True
-        Intent = autoclass("android.content.Intent")
-        IntentFilter = autoclass("android.content.IntentFilter")
-        BatteryManager = autoclass("android.os.BatteryManager")
-        ifilter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
-        b_intent = ctx.registerReceiver(None, ifilter)
-        if b_intent is None:
-            return 0.0, 100, True
-        temp_raw = b_intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0)
-        level = b_intent.getIntExtra(BatteryManager.EXTRA_LEVEL, 100)
-        scale = b_intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
-        plugged = b_intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
-        temp_c = round(temp_raw / 10.0, 1) if temp_raw > 0 else 0.0
-        pct = int((level * 100) / max(1, scale))
-        return temp_c, pct, bool(plugged > 0)
-    except Exception:
-        return 0.0, 100, True
-
-def _get_native_lib_dir():
-    try:
-        from jnius import autoclass
-        try:
-            PythonService = autoclass("org.kivy.android.PythonService")
-            if PythonService.mService:
-                return PythonService.mService.getApplicationInfo().nativeLibraryDir
-        except Exception:
-            pass
-        PythonActivity = autoclass("org.kivy.android.PythonActivity")
-        if PythonActivity.mActivity:
-            return PythonActivity.mActivity.getApplicationInfo().nativeLibraryDir
+        PythonService = autoclass("org.kivy.android.PythonService")
+        srv = PythonService.mService
+        if srv:
+            ext_dir = srv.getExternalFilesDir(None)
+            if ext_dir:
+                p = ext_dir.getAbsolutePath()
+                if p and os.path.isdir(p):
+                    return p
+            int_dir = srv.getFilesDir()
+            if int_dir:
+                p = int_dir.getAbsolutePath()
+                if p and os.path.isdir(p):
+                    return p
     except Exception:
         pass
+    for p in ("/sdcard/Android/data/org.lotnetwork.lotminer/files", "/data/data/org.lotnetwork.lotminer/files"):
+        if os.path.isdir(p):
+            return p
+    return os.path.abspath(".")
+
+def decode_btc_address_script(addr: str) -> bytes:
+    addr = str(addr).strip()
+    if addr.startswith("1") or addr.startswith("3"):
+        num = 0
+        for ch in addr:
+            idx = BASE58_ALPHABET.find(ch)
+            if idx < 0:
+                raise ValueError("Invalid Base58 char")
+            num = num * 58 + idx
+        raw = num.to_bytes(25, "big")
+        if hashlib.sha256(hashlib.sha256(raw[:21]).digest()).digest()[:4] != raw[21:]:
+            raise ValueError("Invalid Base58 checksum")
+        ver = raw[0]
+        h160 = raw[1:21]
+        if ver == 0x00:
+            return b"\x76\xa9\x14" + h160 + b"\x88\xac"
+        if ver == 0x05:
+            return b"\xa9\x14" + h160 + b"\x87"
+        raise ValueError("Unsupported Base58 version")
+    low = addr.lower()
+    if low.startswith("bc1"):
+        pos = low.rfind("1")
+        if pos < 1 or pos + 7 > len(low):
+            raise ValueError("Invalid Bech32 length")
+        data = [BECH32_CHARSET.find(c) for c in low[pos + 1:]]
+        if any(d < 0 for d in data):
+            raise ValueError("Invalid Bech32 char")
+        vals = data[:-6]
+        witver = vals[0]
+        acc, bits, out = 0, 0, bytearray()
+        for v in vals[1:]:
+            acc = (acc << 5) | v
+            bits += 5
+            while bits >= 8:
+                bits -= 8
+                out.append((acc >> bits) & 0xFF)
+        prog = bytes(out)
+        if witver == 0 and len(prog) in (20, 32):
+            return bytes([0x00, len(prog)]) + prog
+        if witver == 1 and len(prog) == 32:
+            return bytes([0x51, 0x20]) + prog
+        raise ValueError("Unsupported witness program")
+    raise ValueError("Unknown BTC address format")
+
+def _load_native_miner():
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    candidates = [os.path.join(base_dir, "libfastminer.so")]
+    try:
+        from jnius import autoclass
+        for cls_name in ("org.kivy.android.PythonActivity", "org.kivy.android.PythonService"):
+            try:
+                cls = autoclass(cls_name)
+                ctx = getattr(cls, "mActivity", None) or getattr(cls, "mService", None)
+                if ctx:
+                    nat_dir = ctx.getApplicationInfo().nativeLibraryDir
+                    if nat_dir:
+                        candidates.insert(0, os.path.join(nat_dir, "libfastminer.so"))
+            except Exception:
+                pass
+    except Exception:
+        pass
+    for path in candidates:
+        if os.path.exists(path):
+            try:
+                lib = ctypes.CDLL(path)
+                lib.mine_batch.argtypes = [
+                    ctypes.POINTER(ctypes.c_uint8),
+                    ctypes.c_uint32,
+                    ctypes.c_uint32,
+                    ctypes.c_uint64,
+                    ctypes.POINTER(ctypes.c_uint32),
+                ]
+                lib.mine_batch.restype = ctypes.c_uint32
+                return lib
+            except Exception:
+                pass
     return None
 
-def load_c_miner():
-    try:
-        lib_dir = _get_native_lib_dir()
-        if not lib_dir:
-            return None
-        so_path = os.path.join(lib_dir, "libfast_miner.so")
-        lib = ctypes.CDLL(so_path)
-        u32 = ctypes.c_uint32
-        u64 = ctypes.c_uint64
-        lib.mine_batch.argtypes = [ctypes.c_char_p, u32, u32, u64, ctypes.POINTER(u32)]
-        lib.mine_batch.restype = u32
-        return lib
-    except Exception:
-        return None
-
-
-def swap32_hex(h: str) -> bytes:
-    b = bytes.fromhex(h)
-    return b"".join(b[i:i + 4][::-1] for i in range(0, len(b), 4))
+NATIVE_LIB = _load_native_miner()
 
 def nbits_to_target(nbits_hex: str) -> int:
     b = bytes.fromhex(nbits_hex)
-    return int.from_bytes(b[1:], "big") * (1 << (8 * (b[0] - 3)))
+    exp = b[0]
+    mant = int.from_bytes(b[1:4], "big")
+    if exp <= 3:
+        return mant >> (8 * (3 - exp))
+    return mant << (8 * (exp - 3))
 
 def diff_to_target(diff: float) -> int:
     if diff <= 0:
-        return DIFF1_TARGET
-    return int(DIFF1_TARGET / diff)
+        diff = 1.0
+    max_t = 0x00000000FFFF0000000000000000000000000000000000000000000000000000
+    return int(max_t / diff)
 
-def target_to_hi64_thresh(target_int: int) -> int:
-    hi64 = target_int >> 192
-    if hi64 > 0x0000004FFFFFFFFF:
-        return 0x0000004FFFFFFFFF
-    return max(1, int(hi64))
+def target_to_diff(target_int: int) -> float:
+    if target_int <= 0:
+        return 0.0
+    max_t = 0x00000000FFFF0000000000000000000000000000000000000000000000000000
+    return max_t / float(target_int)
 
-def format_diff(val: float) -> str:
-    if val <= 0:
-        return "0"
-    for suffix, div in (("T", 1e12), ("G", 1e9), ("M", 1e6), ("K", 1e3)):
-        if val >= div:
-            return f"{val / div:.2f}{suffix}"
-    if val >= 1.0:
-        return f"{val:.2f}"
-    return f"{val:.4f}"
+def format_diff(diff: float) -> str:
+    if diff <= 0:
+        return "0.0"
+    if diff >= 1e12:
+        return f"{diff / 1e12:.2f}T"
+    if diff >= 1e9:
+        return f"{diff / 1e9:.2f}G"
+    if diff >= 1e6:
+        return f"{diff / 1e6:.2f}M"
+    if diff >= 1e3:
+        return f"{diff / 1e3:.2f}K"
+    return f"{diff:.2f}"
+
+def get_android_battery_info() -> tuple[float, int, bool]:
+    try:
+        from jnius import autoclass
+        Intent = autoclass("android.content.Intent")
+        IntentFilter = autoclass("android.content.IntentFilter")
+        BatteryManager = autoclass("android.os.BatteryManager")
+        ctx = None
+        for cls_name in ("org.kivy.android.PythonService", "org.kivy.android.PythonActivity"):
+            try:
+                cls = autoclass(cls_name)
+                ctx = getattr(cls, "mService", None) or getattr(cls, "mActivity", None)
+                if ctx:
+                    break
+            except Exception:
+                pass
+        if ctx:
+            ifilter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+            bstatus = ctx.registerReceiver(None, ifilter)
+            if bstatus:
+                temp_raw = bstatus.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0)
+                level = bstatus.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                scale = bstatus.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
+                status = bstatus.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+                plugged = bstatus.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
+                is_charging = (status == BatteryManager.BATTERY_STATUS_CHARGING or status == BatteryManager.BATTERY_STATUS_FULL or plugged > 0)
+                pct = int(level * 100 / scale) if (level >= 0 and scale > 0) else 100
+                return round(temp_raw / 10.0, 1), pct, is_charging
+    except Exception:
+        pass
+    try:
+        for base in ("/sys/class/power_supply/battery", "/sys/class/power_supply/bms"):
+            t_path = os.path.join(base, "temp")
+            if os.path.exists(t_path):
+                with open(t_path, "r") as f:
+                    val = float(f.read().strip())
+                temp_c = val / 10.0 if val > 100 else val
+                c_path = os.path.join(base, "capacity")
+                pct = 100
+                if os.path.exists(c_path):
+                    with open(c_path, "r") as f:
+                        pct = int(f.read().strip())
+                return round(temp_c, 1), pct, False
+    except Exception:
+        pass
+    return 0.0, 100, False
+
 
 class MinerEngine:
     def __init__(self, data_dir=None, client_tag="NerdMinerV2", start_p2p=True):
-        self.data_dir = data_dir or get_android_data_dir()
-        os.makedirs(self.data_dir, exist_ok=True)
-        self.client_tag = client_tag or "NerdMinerV2"
-        self.cfg_file = os.path.join(self.data_dir, "lot_cfg.json")
-        self.stats_file = os.path.join(self.data_dir, "lot_miner_stats.json")
-        self.cmd_file = os.path.join(self.data_dir, "lot_miner_cmd.json")
+        if data_dir is None:
+            data_dir = get_android_data_dir()
+        os.makedirs(data_dir, exist_ok=True)
+        self.p2p = MobileP2PNode(data_dir=data_dir)
+        if start_p2p:
+            start_mobile_p2p_server(self.p2p, port=8545)
+        self.client_tag = client_tag
         self.running = False
         self.wallet = ""
-        self.worker_name = ""
         self.active_cores = 4
         self.effective_cores = 4
         self.thermal_mode = "ECO"
         self.preferred_pool = "AUTO"
+        self.thermal_throttled = False
         self.bat_temp = 0.0
         self.bat_pct = 100
-        self.bat_plugged = True
-        self.thermal_state = "OK"
-
+        self.bat_charging = False
+        self.start_ts = 0.0
+        self.best_diff = 0.0
+        self.hashes = 0
         self.tickets_sent = 0
-        self.shares_found = 0
         self.pool_shares_sent = 0
         self.btc_blocks_found = 0
-        self.best_difficulty = 0.0
-        self.start_ts = 0.0
-        self.pools = list(POOLS)
-        self.pool_idx = 0
-        self.total_hashes = 0
-        self.current_khs = 0.0
-        self.active_pool = "ОЖИДАНИЕ"
-        self.log_text = "Контроллер BLT в режиме ожидания. Подайте питание."
-        self.prog = 0.0
+        self.khs = 0.0
         self.ticket_ready = False
-        self.hash_lock = threading.Lock()
-        self.sock_lock = threading.Lock()
+        self.active_pool = "ОЖИДАНИЕ"
+        self.log_text = "BLT в режиме ожидания. Подайте питание."
+        self.lock = threading.Lock()
+        self.job_lock = threading.Lock()
         self.current_job = None
-        self.valid_job_ids = set()
-        self.job_version = 0
-        self.pool_difficulty = 1.0
-        self.pool_target = diff_to_target(1.0)
-        self.en1 = ""
-        self.en2_size = 4
-        self.en2_counter = random.randint(1, 0xFFFF)
-        self.version_rolling_mask = 0
-        self.subscribed = False
-        self.authorized = False
-        self.submit_seq = 100
-        self.pending_submits = {}
-        self.pool_sock = None
-        self.last_ticket_prevhash = ""
-        self.c_miner = load_c_miner()
-        self._load_saved_state()
-        self.p2p = MobileP2PNode(data_dir=self.data_dir)
-        if start_p2p:
-            start_mobile_p2p_server(self.p2p, port=8545)
+        self.pool_diff = 1.0
+        self.extranonce1 = ""
+        self.extranonce2_size = 4
+        self.version_mask = 0
+        self.stratum_sock = None
+        self.pool_idx = 0
+        self.force_switch_pool = False
+        self.submit_id = 100
+        self.recent_submits = set()
+        self.sorted_pools = list(SOLO_POOLS)
+        self.pool_fail_counts = {}
+        self.last_best_diff_saved = 0.0
+        self._load_miner_persist(data_dir)
+        self._p_file = os.path.join(data_dir, "miner_persist.json")
 
-    def _load_saved_state(self):
+    def _load_miner_persist(self, data_dir):
+        p_file = os.path.join(data_dir, "miner_persist.json")
         try:
-            if os.path.exists(self.stats_file):
-                with open(self.stats_file, "r", encoding="utf-8") as f:
-                    st = json.load(f)
-                self.tickets_sent = int(st.get("tickets_sent", 0))
-                self.shares_found = int(st.get("shares_found", 0))
-                self.pool_shares_sent = int(st.get("pool_shares_sent", 0))
-                self.btc_blocks_found = int(st.get("btc_blocks_found", 0))
-                self.best_difficulty = float(st.get("best_difficulty", 0.0))
-                self.last_ticket_prevhash = st.get("last_ticket_prevhash", "")
+            if os.path.exists(p_file):
+                with open(p_file, "r", encoding="utf-8") as f:
+                    d = json.load(f)
+                self.best_diff = float(d.get("best_diff", 0.0))
+                self.last_best_diff_saved = self.best_diff
+                self.pool_shares_sent = int(d.get("pool_shares_sent", 0))
+                self.tickets_sent = int(d.get("tickets_sent", 0))
+                self.btc_blocks_found = int(d.get("btc_blocks_found", 0))
         except Exception:
             pass
 
-    def update_thermal_guard(self):
-        temp_c, pct, plugged = get_battery_telemetry()
-        self.bat_temp = temp_c
-        self.bat_pct = pct
-        self.bat_plugged = plugged
-        mode = self.thermal_mode
-        target = self.active_cores
-        state = "OK"
-
-        if mode == "FARM":
-            if temp_c >= 51.0 or (self.thermal_state == "PAUSE" and temp_c > 43.0):
-                target = 0
-                state = "PAUSE"
-            elif temp_c >= 48.0 or (self.thermal_state == "THROTTLE" and temp_c > 45.0):
-                target = 1
-                state = "THROTTLE"
-        else:
-            low_bat_pause = (not plugged) and (pct <= 10 or (self.thermal_state == "PAUSE" and pct < 15))
-            low_bat_throt = (not plugged) and (pct <= 20 or (self.thermal_state == "THROTTLE" and pct < 25))
-            hot_pause = temp_c >= 45.0 or (self.thermal_state == "PAUSE" and temp_c > 37.0)
-            hot_throt = temp_c >= 41.0 or (self.thermal_state == "THROTTLE" and temp_c > 38.0)
-            if hot_pause or low_bat_pause:
-                target = 0
-                state = "PAUSE"
-            elif hot_throt or low_bat_throt:
-                target = 1
-                state = "THROTTLE"
-
-        self.effective_cores = target
-        self.thermal_state = state
-
-    def set_thermal_mode(self, mode: str):
-        self.thermal_mode = "FARM" if str(mode).upper() == "FARM" else "ECO"
-        self.update_thermal_guard()
-        self.save_stats()
-
-    def _find_preferred_idx(self):
-        pref = str(self.preferred_pool or "AUTO").strip()
-        if not pref or pref.upper() == "AUTO":
-            return -1
-        for i, (h, p) in enumerate(self.pools):
-            if f"{h}:{p}" == pref or h == pref:
-                return i
-        return -1
-
-    def set_preferred_pool(self, pref: str):
-        self.preferred_pool = str(pref or "AUTO").strip() or "AUTO"
-        idx = self._find_preferred_idx()
-        if idx >= 0:
-            self.pool_idx = idx
-            if self.running:
-                self.subscribed = False
-                self.authorized = False
-                self.current_job = None
-                self.valid_job_ids.clear()
-                with self.sock_lock:
-                    if self.pool_sock:
-                        try:
-                            self.pool_sock.close()
-                        except Exception:
-                            pass
-                        self.pool_sock = None
-                h, p = self.pools[idx]
-                self.log_text = f"Основной пул: {h}:{p}..."
-        elif self.running:
-            self.log_text = "Режим пула: АВТО (по пингу)"
-        self.save_stats()
-
-    def switch_next_pool(self):
-        self.pool_idx = (self.pool_idx + 1) % len(self.pools)
-        self.subscribed = False
-        self.authorized = False
-        self.current_job = None
-        self.valid_job_ids.clear()
-        with self.sock_lock:
-            if self.pool_sock:
-                try:
-                    self.pool_sock.close()
-                except Exception:
-                    pass
-                self.pool_sock = None
-        nxt_host, nxt_port = self.pools[self.pool_idx]
-        self.log_text = f"Переключение на пул {nxt_host}:{nxt_port}..."
-        self.save_stats()
-
-    def save_stats(self):
+    def _save_miner_persist(self):
         try:
-            with self.p2p.lock:
-                peers_list = sorted(list(self.p2p.active_peers))
-                peers_cnt = len(peers_list)
-                lot_h = self.p2p.lot_height
-                pot_cnt = len(self.p2p.current_pot)
-                in_pot = self.wallet in self.p2p.current_pot
-                acc = self.p2p.accounts.get(self.wallet)
-                won_lot = round(int(acc.get("balance", "0")) / (10**18), 4) if acc else 0
-                luck = float(acc.get("luck_multiplier", 1.0)) if acc else 1.0
-                cd_until = int(acc.get("cooldown_until_btc", 0)) if acc else 0
-                btc_h = int(self.p2p.last_btc_height)
-                recent_tk = list(self.p2p.recent_tickets[:8])
-            uptime_sec = int(time.time() - self.start_ts) if (self.running and self.start_ts > 0) else 0
-            eng_tag = "ARMv8 Crypto" if self.c_miner else "Python"
-            with self.hash_lock:
-                data = {
-                    "running": self.running,
-                    "wallet": self.wallet,
-                    "active_pool": self.active_pool,
-                    "preferred_pool": self.preferred_pool,
-                    "active_cores": self.active_cores,
-                    "effective_cores": self.effective_cores,
-                    "thermal_mode": self.thermal_mode,
-                    "thermal_state": self.thermal_state,
-                    "bat_temp": self.bat_temp,
-                    "bat_pct": self.bat_pct,
-                    "bat_plugged": self.bat_plugged,
-                    "khs": self.current_khs,
-                    "tickets_sent": self.tickets_sent,
-                    "shares_found": self.pool_shares_sent,
-                    "pool_shares_sent": self.pool_shares_sent,
-                    "pool_diff": self.pool_difficulty,
-                    "best_diff": self.best_difficulty,
-                    "best_difficulty": self.best_difficulty,
-                    "best_diff_fmt": format_diff(self.best_difficulty),
-                    "uptime_sec": uptime_sec,
-                    "btc_blocks_found": self.btc_blocks_found,
-                    "won_lot": won_lot,
-                    "luck": luck,
-                    "in_pot": in_pot,
-                    "pot_cnt": pot_cnt,
-                    "cd_left": max(0, cd_until - btc_h),
-                    "peers_cnt": peers_cnt,
-                    "active_peers": peers_list[:15],
-                    "recent_tickets": recent_tk,
-                    "lot_height": lot_h,
-                    "log_text": self.log_text,
-                    "prog": self.prog,
-                    "ticket_ready": self.ticket_ready,
-                    "last_ticket_prevhash": self.last_ticket_prevhash,
-                    "engine": eng_tag,
-                    "ts": time.time(),
-                }
-            tmp = self.stats_file + ".tmp"
+            tmp = self._p_file + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False)
-            os.replace(tmp, self.stats_file)
+                json.dump({
+                    "best_diff": self.best_diff,
+                    "pool_shares_sent": self.pool_shares_sent,
+                    "tickets_sent": self.tickets_sent,
+                    "btc_blocks_found": self.btc_blocks_found,
+                }, f)
+            os.replace(tmp, self._p_file)
+            self.last_best_diff_saved = self.best_diff
         except Exception:
             pass
 
     def _rank_pools_by_latency(self):
-        scored = []
-        for idx, (host, port) in enumerate(POOLS):
-            rtt = 9999.0
+        results = []
+        for host, port in SOLO_POOLS:
             try:
-                t_start = time.monotonic()
-                s = socket.create_connection((host, port), timeout=1.5)
-                rtt = (time.monotonic() - t_start) * 1000.0
+                t0 = time.monotonic()
+                s = socket.create_connection((host, port), timeout=2.5)
+                rtt = time.monotonic() - t0
                 s.close()
+                results.append((rtt, (host, port)))
+            except Exception:
+                results.append((99.0, (host, port)))
+        results.sort(key=lambda x: x[0])
+        self.sorted_pools = [p for _, p in results]
+
+    def set_thermal_mode(self, mode: str):
+        self.thermal_mode = "FARM" if str(mode).upper() == "FARM" else "ECO"
+
+    def set_preferred_pool(self, pool_str: str):
+        self.preferred_pool = str(pool_str).strip() or "AUTO"
+        if self.running:
+            self.force_switch_pool = True
+            try:
+                if self.stratum_sock:
+                    self.stratum_sock.close()
             except Exception:
                 pass
-            scored.append((rtt, idx, (host, port)))
-        scored.sort(key=lambda x: x[0])
-        self.pools = [item[2] for item in scored]
-        pref_idx = self._find_preferred_idx()
-        if pref_idx >= 0:
-            self.pool_idx = pref_idx
-            ph, pp = self.pools[pref_idx]
-            self.log_text = f"Предпочтительный пул: {ph}:{pp}"
-        else:
-            self.pool_idx = 0
-            best_host, best_port = self.pools[0]
-            best_rtt = scored[0][0]
-            if best_rtt < 9000.0:
-                self.log_text = f"Лучший пинг: {best_host}:{best_port} ({int(best_rtt)} мс)"
 
-    def start_mining(self, wallet, cores=4, thermal_mode="ECO", preferred_pool="AUTO"):
+    def _build_ordered_pool_list(self):
+        base_list = list(self.sorted_pools) if self.sorted_pools else list(SOLO_POOLS)
+        if self.preferred_pool and self.preferred_pool != "AUTO" and ":" in self.preferred_pool:
+            try:
+                p_host, p_port_s = self.preferred_pool.split(":", 1)
+                target = (p_host.strip(), int(p_port_s.strip()))
+                rest = [p for p in base_list if p != target]
+                return [target] + rest
+            except Exception:
+                pass
+        return base_list
+
+    def _next_pool_endpoint(self):
+        ordered = self._build_ordered_pool_list()
+        now = time.time()
+        for offset in range(len(ordered)):
+            idx = (self.pool_idx + offset) % len(ordered)
+            ep = ordered[idx]
+            fails, retry_after = self.pool_fail_counts.get(ep, (0, 0.0))
+            if now >= retry_after:
+                self.pool_idx = idx
+                return ep
+        ep = ordered[self.pool_idx % len(ordered)]
+        return ep
+
+    def _record_pool_result(self, ep, success: bool):
+        if success:
+            self.pool_fail_counts.pop(ep, None)
+        else:
+            fails, _ = self.pool_fail_counts.get(ep, (0, 0.0))
+            fails += 1
+            backoff = min(300.0, 10.0 * (2 ** min(fails - 1, 5)))
+            self.pool_fail_counts[ep] = (fails, time.time() + backoff)
+
+    def start_mining(self, wallet: str, cores: int, thermal_mode: str = "ECO", preferred_pool: str = "AUTO"):
         if self.running:
             return
         self.wallet = wallet.strip()
-        self.worker_name = self.wallet if "." in self.wallet else f"{self.wallet}.android"
-        self.active_cores = cores
+        self.active_cores = max(1, min(8, int(cores)))
+        self.effective_cores = self.active_cores
         self.thermal_mode = "FARM" if str(thermal_mode).upper() == "FARM" else "ECO"
-        self.preferred_pool = str(preferred_pool or "AUTO").strip() or "AUTO"
-        self.update_thermal_guard()
-        self.start_ts = time.time()
+        self.preferred_pool = str(preferred_pool).strip() or "AUTO"
         self.running = True
-        self.subscribed = False
-        self.authorized = False
-        self.current_job = None
-        self.valid_job_ids.clear()
-        self.active_pool = "ЗАМЕР ПИНГА..."
-        self.log_text = f"Поиск пула ({cores} яд. | {self.thermal_mode})..."
-        self.save_stats()
-        threading.Thread(target=self._boot_and_read_loop, daemon=True).start()
-        for tid in range(self.active_cores):
-            threading.Thread(target=self.hash_worker_loop, args=(tid,), daemon=True).start()
-
-    def _boot_and_read_loop(self):
-        self._rank_pools_by_latency()
-        self.pool_reader_loop()
+        self.start_ts = time.time()
+        self.hashes = 0
+        self.ticket_ready = False
+        self.active_pool = "ПОИСК ПУЛА..."
+        self.log_text = f"Замер пинга пулов ({self.active_cores} яд. | {self.thermal_mode})..."
+        threading.Thread(target=self._stratum_loop, daemon=True).start()
+        threading.Thread(target=self._speed_loop, daemon=True).start()
+        for idx in range(self.active_cores):
+            threading.Thread(target=self._hash_worker, args=(idx,), daemon=True).start()
 
     def stop_mining(self):
         self.running = False
-        self.subscribed = False
-        self.authorized = False
-        self.current_job = None
-        self.valid_job_ids.clear()
-        self.current_khs = 0.0
-        self.prog = 0.0
-        self.ticket_ready = False
-        self.thermal_state = "OK"
         self.active_pool = "ОСТАНОВЛЕН"
-        self.log_text = "Питание отключено. Чип остановлен."
-        with self.sock_lock:
-            if self.pool_sock:
+        self.log_text = "Питание чипа снято."
+        self._save_miner_persist()
+        try:
+            if self.stratum_sock:
+                self.stratum_sock.close()
+        except Exception:
+            pass
+
+    def switch_next_pool(self):
+        if not self.running:
+            return
+        self.pool_idx = (self.pool_idx + 1) % len(SOLO_POOLS)
+        self.force_switch_pool = True
+        self.log_text = "Переключение на следующий соло-пул..."
+        try:
+            if self.stratum_sock:
+                self.stratum_sock.close()
+        except Exception:
+            pass
+
+    def _send_json(self, sock, obj):
+        sock.sendall((json.dumps(obj) + "\n").encode("utf-8"))
+
+    def _stratum_loop(self):
+        self._rank_pools_by_latency()
+        if self.preferred_pool and self.preferred_pool != "AUTO":
+            self.pool_idx = 0
+        while self.running:
+            ep = self._next_pool_endpoint()
+            host, port = ep
+            self.force_switch_pool = False
+            try:
+                self.active_pool = f"ПОДКЛ. {host[:14]}"
+                sock = socket.create_connection((host, port), timeout=10)
+                sock.settimeout(45)
                 try:
-                    self.pool_sock.close()
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
                 except Exception:
                     pass
-                self.pool_sock = None
-        self.save_stats()
-
-    def connect_pool(self):
-        total = len(self.pools)
-        for step in range(total):
-            if not self.running:
-                return None, ""
-            idx = (self.pool_idx + step) % total
-            host, port = self.pools[idx]
-            try:
-                self.active_pool = f"ПРОБА: {host}:{port}"
-                self.save_stats()
-                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-                s.settimeout(7)
-                s.connect((host, port))
-                s.settimeout(0.25)
-                self.pool_idx = idx
-                return s, f"{host}:{port}"
-            except Exception:
-                continue
-        return None, ""
-
-    def _send_pool_json(self, payload: dict):
-        with self.sock_lock:
-            if not self.pool_sock:
-                return False
-            try:
-                raw = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
-                self.pool_sock.sendall(raw)
-                return True
-            except Exception:
-                return False
-
-    def _extract_subscribe_result(self, res):
-        if not isinstance(res, list) or len(res) < 3:
-            return None, None
-        en1 = res[1]
-        en2_size = res[2]
-        if isinstance(en1, str) and isinstance(en2_size, int) and en2_size > 0:
-            return en1, en2_size
-        return None, None
-
-    def _is_preferred_alive(self, pref_idx: int) -> bool:
-        if pref_idx < 0 or pref_idx >= len(self.pools):
-            return False
-        host, port = self.pools[pref_idx]
-        try:
-            s = socket.create_connection((host, port), timeout=2.5)
-            s.settimeout(2.5)
-            s.sendall(b'{"id":1,"method":"mining.subscribe","params":["BLTProbe"]}\n')
-            data = s.recv(512)
-            s.close()
-            return b'"result"' in data
-        except Exception:
-            return False
-
-    def pool_reader_loop(self):
-        t0 = time.time()
-        last_hashes = 0
-        last_pref_check = time.time()
-        while self.running:
-            p_sock, pool_endpoint = self.connect_pool()
-            if not p_sock:
-                self.current_khs = 0.0
-                self.active_pool = "НЕТ СВЯЗИ"
-                self.log_text = "Все соло-пулы недоступны, повтор через 10 сек..."
-                self.save_stats()
-                for _ in range(10):
-                    if not self.running:
-                        return
-                    time.sleep(1)
-                continue
-
-            with self.sock_lock:
-                self.pool_sock = p_sock
-                self.pending_submits.clear()
-            self.subscribed = False
-            self.authorized = False
-            self.current_job = None
-            self.valid_job_ids.clear()
-            self.en1 = ""
-            self.en2_size = 4
-            self.version_rolling_mask = 0
-            self.active_pool = pool_endpoint
-            self.pool_difficulty = 1.0
-            self.pool_target = diff_to_target(1.0)
-            eng = "ARMv8 Crypto" if self.c_miner else "Python"
-            self.log_text = f"Подключен: {pool_endpoint} | Stratum handshake..."
-            self.prog = 0.05
-            self.save_stats()
-
-            self._send_pool_json({
-                "id": 9,
-                "method": "mining.configure",
-                "params": [["version-rolling"], {"version-rolling.mask": "1fffe000", "version-rolling.min-bit-count": 2}]
-            })
-            if not self._send_pool_json({"id": 1, "method": "mining.subscribe", "params": [self.client_tag]}):
-                self.pool_idx = (self.pool_idx + 1) % len(self.pools)
-                continue
-
-            buf = ""
-            last_net_activity = time.time()
-            connect_ts = time.time()
-            while self.running:
-                now = time.time()
-                if not self.authorized and (now - connect_ts) > 15.0:
-                    self.log_text = f"Таймаут авторизации {pool_endpoint}, смена пула..."
-                    self.pool_idx = (self.pool_idx + 1) % len(self.pools)
-                    break
-                if now - last_net_activity > 120.0:
-                    self.log_text = f"Таймаут сети {pool_endpoint}, смена пула..."
-                    self.pool_idx = (self.pool_idx + 1) % len(self.pools)
-                    break
-
-                if now - last_pref_check >= 300.0:
-                    last_pref_check = now
-                    pref_idx = self._find_preferred_idx()
-                    if pref_idx >= 0 and pref_idx != self.pool_idx and self._is_preferred_alive(pref_idx):
-                        ph, pp = self.pools[pref_idx]
-                        self.log_text = f"Автовозврат на предпочтительный пул {ph}:{pp}..."
-                        self.pool_idx = pref_idx
+                self.stratum_sock = sock
+                self._send_json(sock, {"id": 1, "method": "mining.configure", "params": [["version-rolling"], {"version-rolling.mask": "1fffe000"}]})
+                self._send_json(sock, {"id": 2, "method": "mining.subscribe", "params": [f"{self.client_tag}/1.0.0"]})
+                self._send_json(sock, {"id": 3, "method": "mining.authorize", "params": [f"{self.wallet}.android", "x"]})
+                buf = ""
+                authorized = False
+                while self.running and not self.force_switch_pool:
+                    chunk = sock.recv(4096)
+                    if not chunk:
                         break
-
-                if now - t0 >= 1.5:
-                    self.update_thermal_guard()
-                    with self.hash_lock:
-                        cur_h = self.total_hashes
-                    raw_kh = ((cur_h - last_hashes) / (now - t0)) / 1000.0
-                    last_hashes = cur_h
-                    t0 = now
-                    if self.current_khs <= 0.0 or raw_kh <= 0.0:
-                        self.current_khs = raw_kh
-                    else:
-                        self.current_khs = self.current_khs * 0.72 + raw_kh * 0.28
-                    job = self.current_job
-                    self.ticket_ready = bool(job and job[1] == self.last_ticket_prevhash)
-                    self.prog = 1.0 if self.ticket_ready else min(0.95, (cur_h % 2_000_000) / 2_000_000.0)
-                    if self.thermal_state == "PAUSE":
-                        self.log_text = f"ПАУЗА ЗАЩИТЫ ({self.bat_temp}°C | {self.bat_pct}%) — охлаждение..."
-                    elif self.thermal_state == "THROTTLE":
-                        self.log_text = f"ЗАЩИТА {self.thermal_mode}: 1 ядро CPU ({self.bat_temp}°C | {self.bat_pct}%)"
-                    self.save_stats()
-
+                    buf += chunk.decode("utf-8", errors="ignore")
+                    while "\n" in buf:
+                        line, buf = buf.split("\n", 1)
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            msg = json.loads(line)
+                        except Exception:
+                            continue
+                        method = msg.get("method")
+                        msg_id = msg.get("id")
+                        if msg_id == 1 and isinstance(msg.get("result"), dict):
+                            mask_hex = msg["result"].get("version-rolling.mask", "0")
+                            try:
+                                self.version_mask = int(mask_hex, 16)
+                            except Exception:
+                                self.version_mask = 0
+                        elif msg_id == 2 and isinstance(msg.get("result"), list):
+                            res = msg["result"]
+                            if len(res) >= 3:
+                                self.extranonce1 = str(res[1])
+                                self.extranonce2_size = int(res[2])
+                        elif msg_id == 3:
+                            if msg.get("result") is True:
+                                authorized = True
+                                self._record_pool_result(ep, True)
+                                self.active_pool = f"{host}:{port}"
+                                self.log_text = f"В сети пула {host}:{port} • Шара для BTC + BLT"
+                            else:
+                                err = msg.get("error")
+                                self.log_text = f"Отказ пула {host}: {err}"
+                                self.force_switch_pool = True
+                        elif msg_id in self.recent_submits:
+                            self.recent_submits.discard(msg_id)
+                            if msg.get("result") is True:
+                                self.log_text = f"Пул {host} принял шару! (Всего: {self.pool_shares_sent})"
+                            else:
+                                err = msg.get("error")
+                                self.log_text = f"Пул {host} отклонил шару: {err}"
+                        elif method == "mining.set_difficulty":
+                            params = msg.get("params", [])
+                            if params:
+                                self.pool_diff = float(params[0])
+                        elif method == "mining.notify":
+                            p = msg.get("params", [])
+                            if len(p) >= 8:
+                                clean_flag = bool(p[8]) if len(p) > 8 else False
+                                new_prev = str(p[1])
+                                with self.job_lock:
+                                    old_prev = self.current_job["prevhash"] if self.current_job else ""
+                                    self.current_job = {
+                                        "job_id": str(p[0]),
+                                        "prevhash": new_prev,
+                                        "coinb1": str(p[2]),
+                                        "coinb2": str(p[3]),
+                                        "merkle": list(p[4]),
+                                        "version": str(p[5]),
+                                        "nbits": str(p[6]),
+                                        "ntime": str(p[7]),
+                                        "clean": clean_flag,
+                                    }
+                                if clean_flag and new_prev and new_prev != old_prev:
+                                    try:
+                                        btc_h_hex = stratum_prevhash_to_btc_hash(new_prev)
+                                        threading.Thread(
+                                            target=self.p2p.on_stratum_new_block,
+                                            args=(btc_h_hex,),
+                                            daemon=True,
+                                        ).start()
+                                    except Exception:
+                                        pass
+                                if authorized:
+                                    self.active_pool = f"{host}:{port}"
                 try:
-                    raw = p_sock.recv(4096).decode("utf-8", errors="ignore")
-                    if not raw:
-                        break
-                    last_net_activity = time.time()
-                    buf += raw
-                except socket.timeout:
-                    continue
+                    sock.close()
                 except Exception:
-                    break
+                    pass
+                if self.running and not self.force_switch_pool:
+                    self._record_pool_result(ep, False)
+                    self.pool_idx = (self.pool_idx + 1) % len(SOLO_POOLS)
+                    self.log_text = f"Обрыв связи с {host}, переход на резервный пул..."
+                    time.sleep(2.0)
+            except Exception:
+                self._record_pool_result(ep, False)
+                self.pool_idx = (self.pool_idx + 1) % len(SOLO_POOLS)
+                if self.running:
+                    self.log_text = f"Пул {host} недоступен, пробую следующий..."
+                    time.sleep(2.0)
 
-                while "\n" in buf:
-                    line, buf = buf.split("\n", 1)
-                    if not line.strip():
-                        continue
-                    try:
-                        msg = json.loads(line)
-                    except Exception:
-                        continue
+    def _build_header(self, job, enonce2_hex, vmask_bits):
+        coinbase_hex = job["coinb1"] + self.extranonce1 + enonce2_hex + job["coinb2"]
+        merkle = dsha(bytes.fromhex(coinbase_hex))
+        for branch_hex in job["merkle"]:
+            merkle = dsha(merkle + bytes.fromhex(branch_hex))
+        ver_int = int(job["version"], 16)
+        if self.version_mask:
+            ver_int = (ver_int & ~self.version_mask) | (vmask_bits & self.version_mask)
+        ver_le = struct.pack("<I", ver_int)
+        prev_words = bytes.fromhex(job["prevhash"])
+        prev_le = b"".join(prev_words[i:i + 4][::-1] for i in range(0, len(prev_words), 4))
+        ntime_le = bytes.fromhex(job["ntime"])[::-1]
+        nbits_le = bytes.fromhex(job["nbits"])[::-1]
+        return ver_le + prev_le + merkle + ntime_le + nbits_le
 
-                    msg_id = msg.get("id")
-                    method = msg.get("method")
+    def _submit_to_pool(self, job_id, enonce2_hex, ntime_hex, nonce_int, vmask_bits):
+        try:
+            if not self.stratum_sock:
+                return
+            nonce_hex = f"{nonce_int:08x}"
+            self.submit_id += 1
+            sid = self.submit_id
+            self.recent_submits.add(sid)
+            if len(self.recent_submits) > 200:
+                self.recent_submits.clear()
+            params = [f"{self.wallet}.android", job_id, enonce2_hex, ntime_hex, nonce_hex]
+            if self.version_mask:
+                params.append(f"{vmask_bits & self.version_mask:08x}")
+            self._send_json(self.stratum_sock, {"id": sid, "method": "mining.submit", "params": params})
+        except Exception:
+            pass
 
-                    if method == "mining.ping":
-                        if msg_id is not None:
-                            self._send_pool_json({"id": msg_id, "result": True, "error": None})
-                        continue
-                    elif method == "client.get_version":
-                        if msg_id is not None:
-                            self._send_pool_json({"id": msg_id, "result": self.client_tag, "error": None})
-                        continue
-                    elif method == "client.reconnect":
-                        self.log_text = f"[{pool_endpoint}] Переподключение по запросу пула..."
-                        break
-                    elif method == "mining.set_version_mask":
-                        params = msg.get("params", [])
-                        if params and isinstance(params[0], str):
-                            try:
-                                self.version_rolling_mask = int(params[0], 16)
-                            except Exception:
-                                pass
-                        continue
-                    elif method == "mining.set_extranonce":
-                        params = msg.get("params", [])
-                        if len(params) >= 2 and isinstance(params[0], str):
-                            self.en1 = params[0]
-                            self.en2_size = max(1, int(params[1]))
-                            self.job_version += 1
-                        continue
-                    elif method == "mining.set_difficulty":
-                        params = msg.get("params", [])
-                        if params:
-                            new_diff = float(params[0])
-                            if new_diff > 0:
-                                self.pool_difficulty = new_diff
-                                self.pool_target = diff_to_target(new_diff)
-                                if self.thermal_state == "OK":
-                                    self.log_text = f"{pool_endpoint} | сложность: {format_diff(new_diff)}"
-                        continue
-                    elif method == "mining.notify":
-                        params = msg.get("params", [])
-                        if isinstance(params, list) and len(params) >= 9:
-                            clean_jobs = bool(params[8])
-                            if clean_jobs:
-                                self.valid_job_ids.clear()
-                                with self.sock_lock:
-                                    self.pending_submits.clear()
-                            self.valid_job_ids.add(params[0])
-                            if len(self.valid_job_ids) > 12:
-                                self.valid_job_ids = set(list(self.valid_job_ids)[-6:])
-                            self.current_job = params
-                            self.job_version += 1
-                            if self.current_job[1] != self.last_ticket_prevhash and self.thermal_state == "OK":
-                                ab_tag = " +AsicBoost" if self.version_rolling_mask else ""
-                                self.log_text = f"[{pool_endpoint}] Задание BTC ({eng}{ab_tag})"
-                                self.prog = 0.08
-                                self.save_stats()
-                        continue
-
-                    if msg_id == 9:
-                        res = msg.get("result")
-                        if isinstance(res, dict) and res.get("version-rolling") is True:
-                            mask_hex = res.get("version-rolling.mask", "1fffe000")
-                            try:
-                                self.version_rolling_mask = int(str(mask_hex), 16)
-                            except Exception:
-                                self.version_rolling_mask = 0x1fffe000
-                        continue
-                    elif msg_id == 1:
-                        en1, en2_sz = self._extract_subscribe_result(msg.get("result"))
-                        if en1 is not None:
-                            self.en1 = en1
-                            self.en2_size = en2_sz
-                            self.subscribed = True
-                            self._send_pool_json({"id": 2, "method": "mining.suggest_difficulty", "params": [0.05]})
-                            self._send_pool_json({"id": 3, "method": "mining.authorize", "params": [self.worker_name, "x"]})
-                        else:
-                            err = msg.get("error")
-                            self.log_text = f"[{pool_endpoint}] Ошибка subscribe: {err}"
-                            self.pool_idx = (self.pool_idx + 1) % len(self.pools)
-                            break
-                    elif msg_id == 3:
-                        if msg.get("result") is True:
-                            self.authorized = True
-                            if self.thermal_state == "OK":
-                                ab_tag = " +AsicBoost" if self.version_rolling_mask else ""
-                                self.log_text = f"[{pool_endpoint}] Авторизован | {eng}{ab_tag}"
-                            self.save_stats()
-                        else:
-                            err = msg.get("error")
-                            self.log_text = f"[{pool_endpoint}] Отказ авторизации: {err}"
-                            self.pool_idx = (self.pool_idx + 1) % len(self.pools)
-                            break
-                    elif isinstance(msg_id, int) and msg_id >= 100:
-                        with self.sock_lock:
-                            sub_info = self.pending_submits.pop(msg_id, None)
-                        if msg.get("result") is True:
-                            with self.hash_lock:
-                                self.pool_shares_sent += 1
-                                total_ok = self.pool_shares_sent
-                            if self.thermal_state == "OK":
-                                self.log_text = f"[{pool_endpoint}] Шара принята! (всего: {total_ok})"
-                            self.save_stats()
-                        else:
-                            err = msg.get("error")
-                            if self.thermal_state == "OK":
-                                self.log_text = f"[{pool_endpoint}] Шара отклонена: {err}"
-
-            self.subscribed = False
-            self.authorized = False
-            self.current_job = None
-            self.valid_job_ids.clear()
-            with self.sock_lock:
-                if self.pool_sock:
-                    try:
-                        self.pool_sock.close()
-                    except Exception:
-                        pass
-                    self.pool_sock = None
-            if self.running:
-                self.active_pool = "ПЕРЕКЛЮЧЕНИЕ..."
-                self.save_stats()
-                time.sleep(1.5)
-
-    def _on_share_found(self, prevhash, header, win_nonce, btc_target, job_id, en2, ntime, ver_bits_hex=None):
-        h = dsha(header)[::-1]
-        h_int = int.from_bytes(h, "big")
-        share_diff = (DIFF1_TARGET / h_int) if h_int > 0 else 0.0
-        is_btc_block = h_int <= btc_target
-        is_pool_share = h_int <= self.pool_target
-        is_lot_ticket = h_int <= LOT_TICKET_TARGET
-
-        if (is_pool_share or is_btc_block) and self.authorized and (job_id in self.valid_job_ids):
-            n_hex = f"{win_nonce:08x}"
-            with self.sock_lock:
-                self.submit_seq += 1
-                sub_id = self.submit_seq
-                self.pending_submits[sub_id] = (job_id, share_diff)
-            submit_params = [self.worker_name, job_id, en2, ntime, n_hex]
-            if ver_bits_hex is not None:
-                submit_params.append(ver_bits_hex)
-            self._send_pool_json({
-                "id": sub_id,
-                "method": "mining.submit",
-                "params": submit_params
-            })
-
-        send_ticket = False
-        is_new_record = False
-        with self.hash_lock:
-            if is_pool_share or is_btc_block:
-                self.shares_found += 1
-            if share_diff > self.best_difficulty:
-                self.best_difficulty = share_diff
-                is_new_record = True
-            if is_btc_block:
-                self.btc_blocks_found += 1
-                self.log_text = f"БЛОК BITCOIN ДОБЫТ на {self.active_pool}!"
-            elif is_new_record:
-                self.log_text = f"НОВЫЙ РЕКОРД СЛОЖНОСТИ: {format_diff(share_diff)}"
-            if is_lot_ticket and prevhash != self.last_ticket_prevhash:
-                self.last_ticket_prevhash = prevhash
-                send_ticket = True
-
-        if is_pool_share or is_btc_block:
-            self.save_stats()
-
-        if send_ticket:
-            def _bg_ticket_submit():
-                ok, ans = self.p2p.submit_share(self.wallet, header.hex(), broadcast=True)
-                with self.hash_lock:
-                    if ok:
-                        self.tickets_sent += 1
-                    if not is_btc_block and not is_new_record:
-                        self.log_text = f"Чип подписал билет ({ans})"
-                    self.prog = 1.0
-                    self.ticket_ready = True
-                self.save_stats()
-            threading.Thread(target=_bg_ticket_submit, daemon=True).start()
-
-    def _build_work_prefix(self, job, tid, ver_roll_step=0):
-        job_id, prevhash, cb1, cb2, branches, ver, nbits, ntime, _ = job
-        btc_target = nbits_to_target(nbits)
-        base_ver_int = int(ver, 16)
-        mask = self.version_rolling_mask
-        ver_bits_hex = None
-        if mask and ver_roll_step > 0:
-            rolled_bits = ((ver_roll_step & 0xFFFF) << 13) & mask
-            eff_ver_int = (base_ver_int & ~mask) | rolled_bits
-            ver_bits_hex = f"{rolled_bits:08x}"
-        else:
-            eff_ver_int = base_ver_int
-            if mask:
-                ver_bits_hex = "00000000"
-
-        en2_len = max(1, self.en2_size)
-        with self.sock_lock:
-            self.en2_counter = (self.en2_counter + 1) & ((1 << (en2_len * 8)) - 1)
-            en2_val = self.en2_counter
-        en2_hex = f"{en2_val:0{en2_len * 2}x}"
-        merkle = dsha(bytes.fromhex(cb1 + self.en1 + en2_hex + cb2))
-        for b in branches:
-            merkle = dsha(merkle + bytes.fromhex(b))
-        prefix = (
-            struct.pack("<I", eff_ver_int)
-            + swap32_hex(prevhash)
-            + merkle
-            + bytes.fromhex(ntime)[::-1]
-            + bytes.fromhex(nbits)[::-1]
-        )
-        total_cores = max(1, self.active_cores)
-        slice_size = 0xFFFFFFFF // total_cores
-        start_nonce = tid * slice_size
-        end_nonce = 0xFFFFFFFF if tid == total_cores - 1 else (tid + 1) * slice_size - 1
-        return prefix, btc_target, job_id, prevhash, en2_hex, ntime, start_nonce, end_nonce, ver_bits_hex
-
-    def hash_worker_loop(self, tid):
-        local_ver = -1
-        ver_roll_step = 0
-        prefix = b""
-        btc_target = 0
-        job_id = prevhash = en2 = ntime = ""
-        ver_bits_hex = None
-        nonce = start_nonce = end_nonce = 0
-        exhausted = False
+    def _hash_worker(self, core_idx: int):
+        en2_counter = random.randint(1, 0x7FFFFFFF)
+        batch_size = 65536 if NATIVE_LIB else 1024
         found_c = ctypes.c_uint32(0)
-
         while self.running:
-            if tid >= self.effective_cores:
+            if self.thermal_throttled or core_idx >= self.effective_cores:
                 time.sleep(0.5)
                 continue
-            job = self.current_job
-            if not job or not self.en1 or not self.authorized:
-                time.sleep(0.05)
+            with self.job_lock:
+                job = dict(self.current_job) if self.current_job else None
+            if not job or not self.extranonce1:
+                time.sleep(0.15)
                 continue
-
-            if self.job_version != local_ver:
-                local_ver = self.job_version
-                ver_roll_step = 0
-                prefix, btc_target, job_id, prevhash, en2, ntime, start_nonce, end_nonce, ver_bits_hex = self._build_work_prefix(job, tid, ver_roll_step)
-                nonce = start_nonce
-                exhausted = False
-            elif exhausted:
-                ver_roll_step += 1
-                prefix, btc_target, job_id, prevhash, en2, ntime, start_nonce, end_nonce, ver_bits_hex = self._build_work_prefix(job, tid, ver_roll_step)
-                nonce = start_nonce
-                exhausted = False
-
-            if self.c_miner:
-                remain = (end_nonce - nonce) + 1
-                batch = min(3_000_000, remain)
-                if batch <= 0:
-                    exhausted = True
-                    continue
-                found_c.value = 0
-                c_target = max(self.pool_target, LOT_TICKET_TARGET)
-                thresh_hi64 = target_to_hi64_thresh(c_target)
-                step = self.c_miner.mine_batch(
-                    prefix,
-                    nonce,
-                    batch,
-                    ctypes.c_uint64(thresh_hi64),
-                    ctypes.byref(found_c),
-                )
-                if step > 0:
-                    win_nonce = found_c.value
-                    header = prefix + struct.pack("<I", win_nonce)
-                    self._on_share_found(prevhash, header, win_nonce, btc_target, job_id, en2, ntime, ver_bits_hex)
-                    with self.hash_lock:
-                        self.total_hashes += step
-                    if win_nonce >= end_nonce:
-                        exhausted = True
-                    else:
-                        nonce = win_nonce + 1
-                else:
-                    with self.hash_lock:
-                        self.total_hashes += batch
-                    if nonce + batch - 1 >= end_nonce:
-                        exhausted = True
-                    else:
-                        nonce += batch
-            else:
-                for _ in range(15000):
-                    if not self.running or self.job_version != local_ver or tid >= self.effective_cores or exhausted:
+            en2_counter = (en2_counter + 1) & 0xFFFFFFFF
+            en2_hex = en2_counter.to_bytes(self.extranonce2_size, "big").hex()
+            vmask_bits = random.getrandbits(32) if self.version_mask else 0
+            try:
+                hdr76 = self._build_header(job, en2_hex, vmask_bits)
+            except Exception:
+                time.sleep(0.1)
+                continue
+            p_diff = max(0.0001, self.pool_diff)
+            pool_target = diff_to_target(p_diff)
+            btc_target = nbits_to_target(job["nbits"])
+            max_target = max(LOT_TICKET_TARGET, pool_target, btc_target)
+            thresh_hi64 = max_target >> 192
+            start_nonce = random.randint(0, 0xFFFFFFFF - batch_size)
+            if NATIVE_LIB:
+                c_hdr = (ctypes.c_uint8 * 76).from_buffer_copy(hdr76)
+                checked = 0
+                while checked < 262144 and self.running and not self.thermal_throttled and core_idx < self.effective_cores:
+                    if self.current_job and self.current_job["job_id"] != job["job_id"]:
                         break
-                    header = prefix + struct.pack("<I", nonce)
-                    if int.from_bytes(dsha(header)[::-1], "big") <= max(self.pool_target, LOT_TICKET_TARGET):
-                        self._on_share_found(prevhash, header, nonce, btc_target, job_id, en2, ntime, ver_bits_hex)
-                    if nonce >= end_nonce:
-                        exhausted = True
-                    else:
-                        nonce += 1
-                with self.hash_lock:
-                    self.total_hashes += 15000
+                    cur_start = (start_nonce + checked) & 0xFFFFFFFF
+                    hit_offset = NATIVE_LIB.mine_batch(c_hdr, cur_start, batch_size, thresh_hi64, ctypes.byref(found_c))
+                    step_cnt = hit_offset if hit_offset > 0 else batch_size
+                    with self.lock:
+                        self.hashes += step_cnt
+                    if hit_offset > 0:
+                        win_nonce = found_c.value
+                        full_hdr = hdr76 + struct.pack("<I", win_nonce)
+                        pow_int = int.from_bytes(dsha(full_hdr)[::-1], "big")
+                        self._on_candidate_found(job, en2_hex, win_nonce, vmask_bits, full_hdr, pow_int, pool_target, btc_target)
+                    checked += step_cnt
                 time.sleep(0.001)
+            else:
+                for i in range(batch_size):
+                    if not self.running or self.thermal_throttled or core_idx >= self.effective_cores:
+                        break
+                    if self.current_job and self.current_job["job_id"] != job["job_id"]:
+                        break
+                    n = (start_nonce + i) & 0xFFFFFFFF
+                    full_hdr = hdr76 + struct.pack("<I", n)
+                    pow_int = int.from_bytes(dsha(full_hdr)[::-1], "big")
+                    with self.lock:
+                        self.hashes += 1
+                    if pow_int <= max_target:
+                        self._on_candidate_found(job, en2_hex, n, vmask_bits, full_hdr, pow_int, pool_target, btc_target)
+                time.sleep(0.01)
+
+    def _on_candidate_found(self, job, en2_hex, nonce_int, vmask_bits, full_hdr, pow_int, pool_target, btc_target):
+        share_diff = target_to_diff(pow_int)
+        need_save = False
+        if share_diff > self.best_diff:
+            self.best_diff = share_diff
+            if self.best_diff > self.last_best_diff_saved * 1.15:
+                need_save = True
+        if pow_int <= pool_target:
+            with self.lock:
+                self.pool_shares_sent += 1
+            self._submit_to_pool(job["job_id"], en2_hex, job["ntime"], nonce_int, vmask_bits)
+            need_save = True
+        if pow_int <= btc_target:
+            with self.lock:
+                self.btc_blocks_found += 1
+            self.log_text = "СОЛО-БЛОК BITCOIN НАЙДЕН! Награда отправлена пулом!"
+            need_save = True
+        if pow_int <= LOT_TICKET_TARGET:
+            ok, msg = self.p2p.submit_share(self.wallet, full_hdr.hex(), broadcast=True)
+            if ok:
+                with self.lock:
+                    self.tickets_sent += 1
+                    self.ticket_ready = True
+                self.log_text = f"Билет BLT пойман (diff {format_diff(share_diff)}) • {msg}"
+                need_save = True
+        if need_save:
+            self._save_miner_persist()
+
+    def _speed_loop(self):
+        tick = 0
+        while self.running:
+            time.sleep(1.0)
+            tick += 1
+            with self.lock:
+                h = self.hashes
+                self.hashes = 0
+            inst_khs = h / 1000.0
+            self.khs = inst_khs if self.khs <= 0 else (self.khs * 0.65 + inst_khs * 0.35)
+            if tick % 3 == 0:
+                t_c, pct, chg = get_android_battery_info()
+                self.bat_temp = t_c
+                self.bat_pct = pct
+                self.bat_charging = chg
+                if self.thermal_mode == "FARM":
+                    if t_c >= 48.0:
+                        self.thermal_throttled = True
+                        self.effective_cores = 0
+                        self.log_text = f"ФЕРМА ПАУЗА: перегрев АКБ {t_c}°C (остывание до 43°C)"
+                    elif t_c >= 44.0 and not self.thermal_throttled:
+                        self.effective_cores = max(1, self.active_cores // 2)
+                    elif self.thermal_throttled and t_c <= 43.0:
+                        self.thermal_throttled = False
+                        self.effective_cores = self.active_cores
+                        self.log_text = f"ФЕРМА: температура в норме ({t_c}°C), все ядра в работе"
+                    elif not self.thermal_throttled:
+                        self.effective_cores = self.active_cores
+                else:
+                    if t_c >= 41.0 or (pct <= 20 and not chg):
+                        self.thermal_throttled = True
+                        self.effective_cores = 0
+                        why = f"нагрев АКБ {t_c}°C" if t_c >= 41.0 else f"заряд АКБ {pct}%"
+                        self.log_text = f"ПАУЗА ECO: {why} (защита смартфона)"
+                    elif t_c >= 38.0 and not self.thermal_throttled:
+                        self.effective_cores = max(1, self.active_cores // 2)
+                    elif self.thermal_throttled and t_c <= 37.0 and (pct > 22 or chg):
+                        self.thermal_throttled = False
+                        self.effective_cores = self.active_cores
+                        self.log_text = f"ECO: чип восстановлен ({t_c}°C, АКБ {pct}%)"
+                    elif not self.thermal_throttled:
+                        self.effective_cores = self.active_cores
+
+    def get_stats(self) -> dict:
+        with self.p2p.lock:
+            acc = self.p2p.accounts.get(self.wallet, {})
+            won = round(int(acc.get("balance", "0")) / DECIMALS, 4)
+            luck = acc.get("luck_multiplier", 1.0)
+            in_pot = self.wallet in self.p2p.current_pot
+            peers_cnt = len(self.p2p.active_peers)
+            relays_cnt = len(self.p2p.active_relays)
+            pot_cnt = len(self.p2p.current_pot)
+            lot_h = self.p2p.lot_height
+            btc_h = self.p2p.last_btc_height
+            active_peers_list = sorted(list(self.p2p.active_peers))
+            active_relays_list = []
+            for ep in sorted(list(self.p2p.active_relays)):
+                rtt = self.p2p.relays.get(ep, {}).get("rtt", 0.0)
+                active_relays_list.append(f"{ep} ({int(rtt)} мс)" if 0 < rtt < 9000 else ep)
+            recent_tickets_list = list(self.p2p.recent_tickets[:6])
+        if not self.running:
+            prog = 0.0
+        elif in_pot or self.ticket_ready:
+            prog = 1.0
+        else:
+            prog = min(0.95, (time.time() - self.start_ts) / 25.0)
+        return {
+            "running": self.running,
+            "wallet": self.wallet,
+            "active_cores": self.active_cores,
+            "effective_cores": self.effective_cores,
+            "thermal_mode": self.thermal_mode,
+            "preferred_pool": self.preferred_pool,
+            "khs": round(self.khs, 2),
+            "tickets_sent": self.tickets_sent,
+            "pool_shares_sent": self.pool_shares_sent,
+            "btc_blocks_found": self.btc_blocks_found,
+            "won_lot": won,
+            "luck": luck,
+            "in_pot": in_pot,
+            "peers_cnt": peers_cnt,
+            "relays_cnt": relays_cnt,
+            "pot_cnt": pot_cnt,
+            "lot_height": lot_h,
+            "btc_height": btc_h,
+            "active_peers": active_peers_list,
+            "active_relays": active_relays_list,
+            "recent_tickets": recent_tickets_list,
+            "best_diff": self.best_diff,
+            "best_diff_fmt": format_diff(self.best_diff),
+            "uptime_sec": int(time.time() - self.start_ts) if self.running else 0,
+            "bat_temp": self.bat_temp,
+            "bat_pct": self.bat_pct,
+            "active_pool": self.active_pool,
+            "log_text": self.log_text,
+            "prog": prog,
+            "ticket_ready": in_pot or self.ticket_ready,
+            "native_arm": bool(NATIVE_LIB),
+        }
