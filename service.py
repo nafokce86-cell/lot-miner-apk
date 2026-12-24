@@ -1,63 +1,40 @@
 import json
 import os
 import time
-from lot_p2p import broadcast_gossip
+
 from miner_core import MinerEngine, get_android_data_dir
 
-def set_service_foreground_and_locks():
-    try:
-        os.nice(-10)
-    except Exception:
-        pass
+def main():
+    shared_dir = get_android_data_dir()
+    os.makedirs(shared_dir, exist_ok=True)
+    cfg_file = os.path.join(shared_dir, "lot_cfg.json")
+    stats_file = os.path.join(shared_dir, "lot_miner_stats.json")
+    cmd_file = os.path.join(shared_dir, "lot_miner_cmd.json")
+
+    engine = MinerEngine(data_dir=shared_dir, client_tag="NerdMinerV2", start_p2p=True)
+    last_cmd_ts = 0.0
+    wake_lock = None
+    wifi_lock = None
+
     try:
         from jnius import autoclass
         PythonService = autoclass("org.kivy.android.PythonService")
         service = PythonService.mService
-        if not service:
-            return None
-        service.setAutoRestartService(True)
-        Context = autoclass("android.content.Context")
-        PowerManager = autoclass("android.os.PowerManager")
-        pm = service.getSystemService(Context.POWER_SERVICE)
-        wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BLTMinerService::CPUWakeLock")
-        wl.acquire()
-        wm = service.getApplicationContext().getSystemService(Context.WIFI_SERVICE)
-        wlock = wm.createWifiLock(3, "BLTMinerService::WifiLock")
-        wlock.acquire()
-        mlock = wm.createMulticastLock("BLTMinerService::MulticastLock")
-        mlock.setReferenceCounted(False)
-        mlock.acquire()
-        return (wl, wlock, mlock)
-    except Exception:
-        return None
-
-def release_locks(locks):
-    if not locks:
-        return
-    for lk in locks:
-        try:
-            lk.release()
-        except Exception:
-            pass
-
-def main():
-    data_dir = get_android_data_dir()
-    engine = MinerEngine(data_dir=data_dir, client_tag="NerdMinerV2")
-    locks = set_service_foreground_and_locks()
-
-    last_cmd_ts = 0.0
-    try:
-        if os.path.exists(engine.cmd_file):
-            with open(engine.cmd_file, "r", encoding="utf-8") as f:
-                old_cmd = json.load(f)
-            if old_cmd.get("action") == "exit":
-                last_cmd_ts = float(old_cmd.get("ts", 0.0))
+        if service:
+            service.setAutoRestartService(True)
+            Context = autoclass("android.content.Context")
+            pm = service.getSystemService(Context.POWER_SERVICE)
+            wake_lock = pm.newWakeLock(1, "LOTMiner:BgMinerWakeLock")
+            wake_lock.acquire()
+            wm = service.getApplicationContext().getSystemService(Context.WIFI_SERVICE)
+            wifi_lock = wm.createWifiLock(1, "LOTMiner:BgWifiLock")
+            wifi_lock.acquire()
     except Exception:
         pass
 
     try:
-        if os.path.exists(engine.cfg_file):
-            with open(engine.cfg_file, "r", encoding="utf-8") as f:
+        if os.path.exists(cfg_file):
+            with open(cfg_file, "r", encoding="utf-8") as f:
                 cfg = json.load(f)
             if cfg.get("auto_run") and cfg.get("wallet"):
                 engine.start_mining(
@@ -69,12 +46,11 @@ def main():
     except Exception:
         pass
 
-    last_ping_ts = 0.0
-    tick = 0
-    while True:
+    should_exit = False
+    while not should_exit:
         try:
-            if os.path.exists(engine.cmd_file):
-                with open(engine.cmd_file, "r", encoding="utf-8") as f:
+            if os.path.exists(cmd_file):
+                with open(cmd_file, "r", encoding="utf-8") as f:
                     cmd = json.load(f)
                 ts = float(cmd.get("ts", 0.0))
                 if ts > last_cmd_ts:
@@ -91,37 +67,39 @@ def main():
                         engine.stop_mining()
                     elif act == "next_pool":
                         engine.switch_next_pool()
-                    elif act == "set_pool":
-                        engine.set_preferred_pool(cmd.get("preferred_pool", "AUTO"))
                     elif act == "set_mode":
                         engine.set_thermal_mode(cmd.get("thermal_mode", "ECO"))
+                    elif act == "set_pool":
+                        engine.set_preferred_pool(cmd.get("preferred_pool", "AUTO"))
                     elif act == "add_peer":
                         engine.p2p.add_peer(cmd.get("peer", ""))
+                    elif act == "add_relay":
+                        engine.p2p.add_relay(cmd.get("relay", ""))
                     elif act == "exit":
                         engine.stop_mining()
-                        release_locks(locks)
-                        os._exit(0)
+                        should_exit = True
         except Exception:
             pass
 
-        tick += 1
-        if tick >= 8:
-            tick = 0
-            engine.save_stats()
+        try:
+            st = engine.get_stats()
+            st["ts"] = time.time()
+            tmp = stats_file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(st, f, ensure_ascii=False)
+            os.replace(tmp, stats_file)
+        except Exception:
+            pass
 
-        now = time.time()
-        if now - last_ping_ts >= 30.0:
-            last_ping_ts = now
-            with engine.p2p.lock:
-                ping_payload = {
-                    "type": "ping",
-                    "ts": now,
-                    "lot_height": engine.p2p.lot_height,
-                    "state_root": engine.p2p.state_root,
-                    "pot_count": len(engine.p2p.current_pot),
-                }
-            broadcast_gossip(engine.p2p, ping_payload)
-        time.sleep(0.25)
+        time.sleep(1.0)
+
+    try:
+        if wake_lock and wake_lock.isHeld():
+            wake_lock.release()
+        if wifi_lock and wifi_lock.isHeld():
+            wifi_lock.release()
+    except Exception:
+        pass
 
 if __name__ == "__main__":
     main()
