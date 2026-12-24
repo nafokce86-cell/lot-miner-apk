@@ -380,6 +380,7 @@ class InstrumentPanel(BoxLayout):
         self._r_bd.rounded_rectangle = (self.x, self.y, self.width, self.height, self.rad)
         self._r_led.pos = (self.x + dp(8), self.top - dp(3.5))
 
+
 class MetricModule(InstrumentPanel):
     def __init__(self, title, val_text, val_color=(0.98, 0.72, 0.24, 1), led=(0.96, 0.60, 0.14, 0.9), **kwargs):
         super().__init__(orientation="vertical", padding=[dp(7), dp(3), dp(5), dp(2)], spacing=0, led=led, **kwargs)
@@ -497,9 +498,11 @@ class LOTMinerApp(App):
         row1.add_widget(self.mod_speed)
         row1.add_widget(self.mod_shares)
         row1.add_widget(self.mod_tickets)
-        self.mod_blocks = MetricModule("СОЛО-БЛОКИ BTC", "0", val_color=(1.0, 0.55, 0.45, 1), led=(0.95, 0.35, 0.28, 0.9), size_hint_x=0.44)
-        self.mod_won = MetricModule("РЕЕСТР БАЛАНСА BLT", "0 BLT", val_color=(1.0, 0.84, 0.32, 1), led=(1.0, 0.72, 0.18, 1.0), size_hint_x=0.56)
+        self.mod_blocks = MetricModule("БЛОКИ BTC", "0", val_color=(1.0, 0.55, 0.45, 1), led=(0.95, 0.35, 0.28, 0.9), size_hint_x=0.27)
+        self.mod_luck = MetricModule("УДАЧА (LUCK)", "x1.00", val_color=(0.45, 0.96, 0.68, 1), led=(0.30, 0.90, 0.58, 0.9), size_hint_x=0.29)
+        self.mod_won = MetricModule("БАЛАНС BLT", "0 BLT", val_color=(1.0, 0.84, 0.32, 1), led=(1.0, 0.72, 0.18, 1.0), size_hint_x=0.44)
         row2.add_widget(self.mod_blocks)
+        row2.add_widget(self.mod_luck)
         row2.add_widget(self.mod_won)
         self.mod_pool = MetricModule("АКТИВНЫЙ ПУЛ", "ОЖИДАНИЕ", val_color=(0.42, 0.88, 0.98, 1), led=(0.35, 0.82, 0.95, 0.9), size_hint_x=0.46)
         self.mod_diff = MetricModule("BEST DIFF", "0.0", val_color=(0.55, 0.96, 0.68, 1), led=(0.35, 0.92, 0.58, 0.9), size_hint_x=0.27)
@@ -682,25 +685,23 @@ class LOTMinerApp(App):
         st = self.last_srv_stats or {}
         my_addr = f"{get_local_ip()}:8545"
         lot_h = int(st.get("lot_height", 0))
+        btc_h = int(st.get("btc_height", 0))
         peers_cnt = int(st.get("peers_cnt", 0))
+        relays_cnt = int(st.get("relays_cnt", 0))
         pot_cnt = int(st.get("pot_cnt", 0))
         luck = float(st.get("luck", 1.0))
         in_pot = bool(st.get("in_pot", False))
-        cd_left = int(st.get("cd_left", 0))
         bat_temp = float(st.get("bat_temp", 0.0))
         bat_pct = int(st.get("bat_pct", 100))
         active_pool = str(st.get("active_pool", "ОЖИДАНИЕ"))
         best_diff = str(st.get("best_diff_fmt", "0"))
         up_s = int(st.get("uptime_sec", 0))
         active_peers = st.get("active_peers", [])
+        active_relays = st.get("active_relays", [])
         recent_tickets = st.get("recent_tickets", [])
-        if cd_left > 0:
-            pot_status = f"ОТДЫХ ({cd_left} бл. BTC)"
-        elif in_pot:
-            pot_status = "БИЛЕТ В КУБЫШКЕ"
-        else:
-            pot_status = "ОЖИДАНИЕ ШАРЫ"
-        peers_txt = "\n".join([f"• {p}" for p in active_peers]) if active_peers else "• Локальный режим (нет внешних пиров)"
+        pot_status = "БИЛЕТ В КУБЫШКЕ" if in_pot else "ОЖИДАНИЕ ШАРЫ"
+        relays_txt = "\n".join([f"• {r}" for r in active_relays]) if active_relays else "• Подключение к глобальным MQTT-релеям..."
+        peers_txt = "\n".join([f"• {p}" for p in active_peers]) if active_peers else "• Прямых локальных узлов (Wi-Fi) пока нет"
         if recent_tickets:
             tk_lines = []
             for t in recent_tickets:
@@ -710,12 +711,13 @@ class LOTMinerApp(App):
         else:
             tickets_txt = "• Розыгрышей пока не зафиксировано"
         summary = (
-            f"Мой узел BLT: {my_addr} | Блок: #{lot_h}\n"
+            f"Мой узел BLT: {my_addr} | Раунд: #{lot_h} (BTC #{btc_h})\n"
             f"Пул: {active_pool} (Осн: {self.preferred_pool})\n"
             f"Best Diff: {best_diff} | В кубышке: {pot_cnt} уч.\n"
             f"Статус: {pot_status} | Удача: x{luck:.2f}\n"
             f"АКБ: {bat_temp}°C ({bat_pct}%) | Режим: {self.thermal_mode}\n\n"
-            f"АКТИВНЫЕ УЗЛЫ ({peers_cnt + 1}):\n{peers_txt}\n\n"
+            f"КАНАЛЫ СВЯЗИ ИНТЕРНЕТ ({relays_cnt} MQTT-релея):\n{relays_txt}\n\n"
+            f"ПРЯМЫЕ УЗЛЫ P2P ({peers_cnt}):\n{peers_txt}\n\n"
             f"ПОСЛЕДНИЕ ВЫИГРЫШИ BLT:\n{tickets_txt}"
         )
 
@@ -727,7 +729,7 @@ class LOTMinerApp(App):
         scroll.add_widget(info)
         box.add_widget(scroll)
 
-        peer_in = TextInput(hint_text="Внешний узел: IP:8545", multiline=False, font_size="12.5sp", size_hint_y=None, height=dp(36))
+        peer_in = TextInput(hint_text="Узел IP:8545 или mqtt://брокер:1883", multiline=False, font_size="12.5sp", size_hint_y=None, height=dp(36))
         box.add_widget(peer_in)
 
         row = BoxLayout(orientation="horizontal", spacing=dp(6), size_hint_y=None, height=dp(38))
@@ -752,7 +754,7 @@ class LOTMinerApp(App):
             rep_txt = (
                 f"BLT Test | {self.thermal_mode} | {self.active_cores} яд. | {spd_s} | "
                 f"Пул: {active_pool} | Шар: {st.get('pool_shares_sent', 0)} | BestDiff: {best_diff} | "
-                f"Билетов: {st.get('tickets_sent', 0)} | АКБ: {bat_temp}°C | Uptime: {up_s // 60}м"
+                f"Билетов: {st.get('tickets_sent', 0)} | Удача: x{luck:.2f} | АКБ: {bat_temp}°C | Uptime: {up_s // 60}м"
             )
             Clipboard.copy(rep_txt)
             self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] Отчёт теста скопирован в буфер"
@@ -761,10 +763,16 @@ class LOTMinerApp(App):
         def _add(_):
             val = peer_in.text.strip()
             if val:
-                self.send_service_cmd({"action": "add_peer", "peer": val})
-                if self.fb_engine:
-                    self.fb_engine.p2p.add_peer(val)
-                self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] Добавлен узел: {val}"
+                if val.startswith("mqtt://") or val.startswith("tcp://") or ":1883" in val:
+                    self.send_service_cmd({"action": "add_relay", "relay": val})
+                    if self.fb_engine:
+                        self.fb_engine.p2p.add_relay(val)
+                    self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] Добавлен MQTT-релей: {val}"
+                else:
+                    self.send_service_cmd({"action": "add_peer", "peer": val})
+                    if self.fb_engine:
+                        self.fb_engine.p2p.add_peer(val)
+                    self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] Добавлен узел: {val}"
             pop.dismiss()
 
         btn_copy.bind(on_press=_copy)
@@ -869,12 +877,21 @@ class LOTMinerApp(App):
             self.mod_tickets.val_lbl.text = str(st.get("tickets_sent", 0))
             self.mod_shares.val_lbl.text = str(new_shares)
             self.mod_blocks.val_lbl.text = str(st.get("btc_blocks_found", 0))
+            luck_val = float(st.get("luck", 1.0))
+            self.mod_luck.val_lbl.text = f"x{luck_val:.2f}"
+            if luck_val >= 1.5:
+                self.mod_luck.val_lbl.color = (1.0, 0.84, 0.25, 1)
+            elif luck_val < 1.0:
+                self.mod_luck.val_lbl.color = (0.58, 0.78, 0.98, 1)
+            else:
+                self.mod_luck.val_lbl.color = (0.45, 0.96, 0.68, 1)
             self.mod_won.val_lbl.text = f"{st.get('won_lot', 0)} BLT"
             self.mod_pool.val_lbl.text = str(st.get("active_pool", "ОЖИДАНИЕ"))
             self.mod_diff.val_lbl.text = str(st.get("best_diff_fmt", "0.0"))
             self.mod_uptime.val_lbl.text = self._fmt_uptime(int(st.get("uptime_sec", 0)))
             peers_cnt = int(st.get("peers_cnt", 0))
-            self.node_btn.text = f"P2P:{peers_cnt + 1}"
+            relays_cnt = int(st.get("relays_cnt", 0))
+            self.node_btn.text = f"P2P:{peers_cnt + relays_cnt + 1}"
             t_ready = bool(st.get("ticket_ready", False))
             col = (0.25, 0.94, 0.60, 0.95) if t_ready else (1.0, 0.62, 0.14, 0.98)
             self.prog_bar.set_progress(float(st.get("prog", 0.0)), col)
