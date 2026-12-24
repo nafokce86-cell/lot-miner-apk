@@ -112,7 +112,15 @@ def main():
         now = time.time()
         if now - last_ping_ts >= 30.0:
             last_ping_ts = now
-            broadcast_gossip(engine.p2p, {"type": "ping", "ts": now})
+            with engine.p2p.lock:
+                ping_payload = {
+                    "type": "ping",
+                    "ts": now,
+                    "lot_height": engine.p2p.lot_height,
+                    "state_root": engine.p2p.state_root,
+                    "pot_count": len(engine.p2p.current_pot),
+                }
+            broadcast_gossip(engine.p2p, ping_payload)
         time.sleep(0.25)
 
 if __name__ == "__main__":
