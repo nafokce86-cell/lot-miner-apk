@@ -1,5 +1,4 @@
 import ctypes
-import glob
 import hashlib
 import json
 import os
@@ -116,10 +115,7 @@ def decode_btc_address_script(addr: str) -> bytes:
 
 def _load_native_miner():
     base_dir = os.path.dirname(os.path.abspath(__file__))
-    candidates = [
-        os.path.join(base_dir, "libfastminer.so"),
-        os.path.join(os.getcwd(), "libfastminer.so"),
-    ]
+    candidates = [os.path.join(base_dir, "libfastminer.so")]
     try:
         from jnius import autoclass
         for cls_name in ("org.kivy.android.PythonActivity", "org.kivy.android.PythonService"):
@@ -134,11 +130,8 @@ def _load_native_miner():
                 pass
     except Exception:
         pass
-    candidates.extend(glob.glob("/data/app/**/org.lotnetwork.lotminer*/lib/*/libfastminer.so", recursive=True))
-    candidates.extend(glob.glob("/data/data/org.lotnetwork.lotminer/**/libfastminer.so", recursive=True))
-    candidates.append("libfastminer.so")
     for path in candidates:
-        if path == "libfastminer.so" or os.path.exists(path):
+        if os.path.exists(path):
             try:
                 lib = ctypes.CDLL(path)
                 lib.mine_batch.argtypes = [
@@ -234,7 +227,6 @@ def get_android_battery_info() -> tuple[float, int, bool]:
     except Exception:
         pass
     return 0.0, 100, False
-
 
 class MinerEngine:
     def __init__(self, data_dir=None, client_tag="NerdMinerV2", start_p2p=True):
@@ -386,8 +378,7 @@ class MinerEngine:
         self.hashes = 0
         self.ticket_ready = False
         self.active_pool = "ПОИСК ПУЛА..."
-        arm_tag = "ARM-C" if NATIVE_LIB else "PY-FALLBACK"
-        self.log_text = f"Замер пинга пулов ({self.active_cores} яд. | {self.thermal_mode} | {arm_tag})..."
+        self.log_text = f"Замер пинга пулов ({self.active_cores} яд. | {self.thermal_mode})..."
         threading.Thread(target=self._stratum_loop, daemon=True).start()
         threading.Thread(target=self._speed_loop, daemon=True).start()
         for idx in range(self.active_cores):
@@ -418,7 +409,6 @@ class MinerEngine:
 
     def _send_json(self, sock, obj):
         sock.sendall((json.dumps(obj) + "\n").encode("utf-8"))
-
 
     def _stratum_loop(self):
         self._rank_pools_by_latency()
@@ -535,7 +525,6 @@ class MinerEngine:
                 if self.running:
                     self.log_text = f"Пул {host} недоступен, пробую следующий..."
                     time.sleep(2.0)
-
 
     def _build_header(self, job, enonce2_hex, vmask_bits):
         coinbase_hex = job["coinb1"] + self.extranonce1 + enonce2_hex + job["coinb2"]
