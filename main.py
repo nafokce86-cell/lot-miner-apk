@@ -109,11 +109,14 @@ def build_hq_btc_textures():
 
 BTC_GLYPH_TEX, BTC_GLOW_TEX = build_hq_btc_textures()
 
-def request_ignore_battery_opt(activity, Context):
+def _ask_battery_dialog():
     try:
         from jnius import autoclass
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        activity = PythonActivity.mActivity
+        Context = autoclass("android.content.Context")
         Build = autoclass("android.os.Build")
-        if Build.VERSION.SDK_INT < 23:
+        if Build.VERSION.SDK_INT < 23 or not activity:
             return
         pm = activity.getSystemService(Context.POWER_SERVICE)
         pkg = activity.getPackageName()
@@ -132,7 +135,6 @@ def set_android_background_mode(enable: bool, ask_battery: bool = False):
         from jnius import autoclass
         PythonActivity = autoclass("org.kivy.android.PythonActivity")
         activity = PythonActivity.mActivity
-        Context = autoclass("android.content.Context")
         ServiceClass = autoclass("org.lotnetwork.lotminer.ServiceMinerservice")
         if enable:
             try:
@@ -140,9 +142,9 @@ def set_android_background_mode(enable: bool, ask_battery: bool = False):
                 request_permissions([Permission.POST_NOTIFICATIONS, Permission.WAKE_LOCK])
             except Exception:
                 pass
-            if ask_battery:
-                request_ignore_battery_opt(activity, Context)
             ServiceClass.start(activity, "")
+            if ask_battery:
+                Clock.schedule_once(lambda _dt: _ask_battery_dialog(), 1.5)
         else:
             try:
                 ServiceClass.stop(activity)
@@ -219,6 +221,7 @@ class CryptoChipWidget(Widget):
             return x0 + (x1 - x0) * k, y0 + (y1 - y0) * k
         k = (dist - d1) / max(1.0, d2)
         return x1 + (x2 - x1) * k, y1 + (y2 - y1) * k
+
 
     def _step(self, dt):
         if self.paused:
@@ -785,7 +788,7 @@ class LOTMinerApp(App):
             if not (addr.startswith("1") or addr.startswith("3") or addr.startswith("bc1")) or len(addr) < 26:
                 self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] ОШИБКА: неверный формат BTC-адреса"
                 return
-            self._grace_until = time.time() + 9.0
+            self._grace_until = time.time() + 10.0
             self.save_cfg(addr, True)
             set_android_background_mode(True, ask_battery=True)
             self.send_service_cmd({
@@ -797,7 +800,8 @@ class LOTMinerApp(App):
             })
             self._set_running_visuals(True)
             self.log_lbl.text = f"[{time.strftime('%H:%M:%S')}] Питание подано ({self.active_cores} яд. | {self.thermal_mode})..."
-            Clock.schedule_once(lambda _dt: self._verify_service_alive(addr), 8.0)
+            Clock.schedule_once(lambda _dt: set_android_background_mode(True, ask_battery=False), 3.0)
+            Clock.schedule_once(lambda _dt: self._verify_service_alive(addr), 8.5)
         else:
             self._grace_until = time.time() + 4.0
             addr = self.addr_input.text.strip()
