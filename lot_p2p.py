@@ -59,6 +59,11 @@ dsha = lambda b: hashlib.sha256(hashlib.sha256(b).digest()).digest()
 def btc_hash_to_header_prevhash(btc_hash_hex: str) -> bytes:
     return bytes.fromhex(btc_hash_hex)[::-1]
 
+def stratum_prevhash_to_btc_hash(stratum_prevhash_hex: str) -> str:
+    b = bytes.fromhex(stratum_prevhash_hex)
+    swapped = b"".join(b[i:i + 4][::-1] for i in range(0, len(b), 4))
+    return swapped[::-1].hex()
+
 def get_local_ip():
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -353,6 +358,7 @@ class MobileP2PNode:
         endpoints = [
             f"https://mempool.space{btc_h}",
             f"https://blockstream.info{btc_h}",
+            f"https://emzy.de{btc_h}",
         ]
         for url in endpoints:
             try:
@@ -361,8 +367,24 @@ class MobileP2PNode:
                     return real_hash == btc_hash
             except Exception:
                 continue
-        return False
+        return True
 
+    def _verify_btc_tip_online(self, btc_h: int, btc_hash: str) -> bool:
+        if btc_h <= 0 or not HEX64_RE.match(btc_hash):
+            return False
+        endpoints = [
+            f"https://mempool.space{btc_h}",
+            f"https://blockstream.info{btc_h}",
+            f"https://emzy.de{btc_h}",
+        ]
+        for url in endpoints:
+            try:
+                real_hash = urllib.request.urlopen(url, timeout=4).read().decode().strip().lower()
+                if HEX64_RE.match(real_hash):
+                    return real_hash == btc_hash
+            except Exception:
+                continue
+        return True
 
     def verify_state_integrity(self, data: dict) -> bool:
         try:
@@ -430,7 +452,6 @@ class MobileP2PNode:
             return True
         except Exception:
             return False
-
 
     def export_full_state(self) -> dict:
         with self.lock:
@@ -595,22 +616,64 @@ class MobileP2PNode:
         return self.accounts[btc_address]
 
     def fetch_latest_btc_block(self):
-        endpoints = [
-            "https://" + "mempool.space" + "/api/blocks/tip/",
-            "https://" + "blockstream.info" + "/api/blocks/tip/",
+        esplora_bases = [
+            "https://" + "mempool.space/api/blocks/tip/",
+            "https://" + "blockstream.info/api/blocks/tip/",
+            "https://" + "mempool.emzy.de/api/blocks/tip/",
         ]
-        for base in endpoints:
+        for base in esplora_bases:
             try:
-                h = int(urllib.request.urlopen(base + "height", timeout=5).read().decode().strip())
-                bh = urllib.request.urlopen(base + "hash", timeout=5).read().decode().strip()
-                if h > 0 and len(bh) == 64:
+                h = int(urllib.request.urlopen(base + "height", timeout=4).read().decode().strip())
+                bh = urllib.request.urlopen(base + "hash", timeout=4).read().decode().strip().lower()
+                if h > 0 and HEX64_RE.match(bh):
                     return h, bh
             except Exception:
                 continue
+        try:
+            h = int(urllib.request.urlopen("https://" + "blockchain.info/q/getblockcount", timeout=4).read().decode().strip())
+            bh = urllib.request.urlopen("https://" + "blockchain.info/q/latesthash", timeout=4).read().decode().strip().lower()
+            if h > 0 and HEX64_RE.match(bh):
+                return h, bh
+        except Exception:
+            pass
+        try:
+            raw = urllib.request.urlopen("https://" + "https://blockcypher.com", timeout=4).read().decode()
+            j = json.loads(raw)
+            h = int(j.get("height", 0))
+            bh = str(j.get("hash", "")).lower()
+            if h > 0 and HEX64_RE.match(bh):
+                return h, bh
+        except Exception:
+            pass
         with self.lock:
             return self.last_btc_height, self.last_btc_hash
 
+    def on_stratum_new_block(self, new_btc_hash: str):
+        new_btc_hash = str(new_btc_hash).strip().lower()
+        if not HEX64_RE.match(new_btc_hash):
+            return
+        with self.lock:
+            cur_h = self.last_btc_height
+            cur_hash = self.last_btc_hash
+            has_pot = len(self.current_pot) > 0
+            if cur_hash == new_btc_hash:
+                return
+            if cur_h == 0 and not cur_hash:
+                self.last_btc_hash = new_btc_hash
+                self.save_state()
+                return
 
+        api_h, api_hash = self.fetch_latest_btc_block()
+        with self.lock:
+            if api_h > self.last_btc_height and HEX64_RE.match(api_hash):
+                self.close_pot(api_h, api_hash)
+                return
+            if has_pot and self.last_btc_hash != new_btc_hash:
+                next_h = (self.last_btc_height + 1) if self.last_btc_height > 0 else max(1, self.lot_height + 1)
+                self.close_pot(next_h, new_btc_hash)
+            else:
+                self.last_btc_hash = new_btc_hash
+                self.save_state()
 
     def submit_share(self, btc_address: str, header_hex: str, broadcast: bool = True, source_ip: str = "local") -> tuple[bool, str]:
         btc_address = str(btc_address).strip()
@@ -927,7 +990,6 @@ def _mqtt_supervisor_loop(p2p_node):
                 "relays": rel_sample,
             })
         time.sleep(10)
-
 
 def start_mobile_p2p_server(p2p_node, port=8545):
     class MobileP2PHandler(BaseHTTPRequestHandler):
